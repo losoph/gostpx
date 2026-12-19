@@ -1377,6 +1377,25 @@ func fetchExternalIPFromURL(ctx context.Context, apiURL, httpProxyAddr string) (
 	return "", "", fmt.Errorf("unable to parse external IP from response")
 }
 
+// EffectiveListenAddrs returns the addresses a live session really bound,
+// preferring state.json over the configured pair (ADR-025).
+func EffectiveListenAddrs(cfg *config.Config, st *state.State) (string, string) {
+	var httpListen, socksListen string
+	if st != nil {
+		httpListen = st.HTTPListen
+		socksListen = st.SOCKSListen
+	}
+	if cfg != nil {
+		if httpListen == "" {
+			httpListen = cfg.Sysproxy.HTTPListen
+		}
+		if socksListen == "" {
+			socksListen = cfg.Sysproxy.SOCKSListen
+		}
+	}
+	return httpListen, socksListen
+}
+
 // StopActiveSession cleanly requests the running session process (e.g. foreground CLI or tray)
 // to terminate, and guarantees system proxy is unset.
 func StopActiveSession(statePath string, reason string) error {

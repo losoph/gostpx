@@ -313,11 +313,7 @@ func main() {
 			if sess.IsActive() {
 				ip, country, err = sess.GetExternalIP(ctx, force)
 			} else if st.ActiveSession && session.IsPIDAlive(st.PID) && st.PID != os.Getpid() {
-				cfg := sess.Config()
-				httpListen := ""
-				if cfg != nil {
-					httpListen = cfg.Sysproxy.HTTPListen
-				}
+				httpListen, _ := session.EffectiveListenAddrs(sess.Config(), st)
 				ip, country, err = session.FetchExternalIP(ctx, httpListen)
 			} else {
 				ip, country, err = sess.GetExternalIP(ctx, force)
@@ -977,7 +973,8 @@ func runConnwatchCheck(app *application.App, sess *session.Session, configPath, 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	ignore, dnsWarnings := connwatch.BuildIgnore(ctx, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen, cfg.Proxy.Host, selfPIDs...)
+	httpListen, socksListen := session.EffectiveListenAddrs(cfg, st)
+	ignore, dnsWarnings := connwatch.BuildIgnore(ctx, httpListen, socksListen, cfg.Proxy.Host, selfPIDs...)
 	warnings = append(warnings, dnsWarnings...)
 
 	snap, err := connwatch.TakeSnapshot(ctx)
