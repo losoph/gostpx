@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"runtime/debug"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -14,11 +13,6 @@ import (
 	"github.com/losoph/gostpx/internal/notify"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/w32"
-)
-
-const (
-	expectedWailsModule  = "github.com/wailsapp/wails/v3"
-	expectedWailsVersion = "v3.0.0-beta.25"
 )
 
 var (
@@ -34,9 +28,6 @@ var (
 )
 
 func initNotifications(tray *application.SystemTray) {
-	if isSelftest() {
-		return
-	}
 	notifyMu.Lock()
 	defer notifyMu.Unlock()
 	trayInstance = tray
@@ -47,22 +38,6 @@ func disableNotifications(reason string) {
 	notifyErrOnce.Do(func() {
 		fmt.Fprintf(os.Stderr, "gostpxw: уведомления трея отключены: %s\n", reason)
 	})
-}
-
-func verifyWailsVersion() error {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return fmt.Errorf("информация о сборке (BuildInfo) недоступна")
-	}
-	for _, dep := range info.Deps {
-		if dep.Path == expectedWailsModule {
-			if dep.Version != expectedWailsVersion {
-				return fmt.Errorf("версия %s (%s) не совпадает с %s", expectedWailsModule, dep.Version, expectedWailsVersion)
-			}
-			return nil
-		}
-	}
-	return fmt.Errorf("модуль %s не найден в BuildInfo", expectedWailsModule)
 }
 
 func extractTrayHandles(tray *application.SystemTray) (w32.HWND, uint32, error) {
@@ -148,11 +123,10 @@ func getTrayHandles() (w32.HWND, uint32, bool) {
 		}
 	}()
 
-	if err := verifyWailsVersion(); err != nil {
-		disableNotifications(err.Error())
-		return 0, 0, false
-	}
-
+	// Do not pin Wails by exact version here. The reflection below validates
+	// the private tray layout structurally and every access is protected by
+	// recover; an exact version check would disable notifications after every
+	// compatible Wails upgrade.
 	hwnd, uid, err := extractTrayHandles(trayInstance)
 	if err != nil {
 		disableNotifications(err.Error())

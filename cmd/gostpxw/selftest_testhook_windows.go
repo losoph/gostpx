@@ -23,6 +23,43 @@ func isSelftest() bool {
 	return os.Getenv("GOSTPX_SELFTEST") == "1"
 }
 
+func verifyNotificationTray() {
+	fmt.Println("[SELFTEST] Testing tray notification handles...")
+
+	// Wails starts pending trays asynchronously. Probe the layout on the main
+	// thread, where Wails initializes it, until the native window exists.
+	// getTrayHandles intentionally disables notifications on the first
+	// structural error, so it must only be called after readiness is established.
+	deadline := time.Now().Add(2 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		application.InvokeSync(func() {
+			defer func() {
+				if recover() != nil {
+					ready = false
+				}
+			}()
+			hwnd, uid, err := extractTrayHandles(trayInstance)
+			ready = err == nil && hwnd != 0 && uid != 0
+		})
+		if ready {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		fmt.Fprintln(os.Stderr, "[SELFTEST] FAILED: tray did not become ready within 2s")
+		os.Exit(1)
+	}
+
+	hwnd, uid, ok := getTrayHandles()
+	if !ok || hwnd == 0 || uid == 0 {
+		fmt.Fprintf(os.Stderr, "[SELFTEST] FAILED: tray notification handles are unavailable (hwnd=%v uid=%d ok=%v)\n", hwnd, uid, ok)
+		os.Exit(1)
+	}
+	fmt.Println("[SELFTEST] Tray notification handles verified")
+}
+
 func setupSelftestEnvironment(configPath string) {
 	srv, err := testupstream.Start()
 	if err != nil {
@@ -99,6 +136,7 @@ func runSelftest(
 	}
 
 	pingMainThread("initial main thread ping")
+	verifyNotificationTray()
 
 	// 0. Verify external CLI session detection via state.json fsnotify
 	fmt.Println("[SELFTEST] Testing external CLI session detection via state.json fsnotify...")

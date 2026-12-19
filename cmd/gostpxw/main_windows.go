@@ -141,10 +141,7 @@ func main() {
 	systray := app.SystemTray.New()
 	systray.SetIcon(trayIcons.IconOff)
 	systray.SetTooltip("gostpx: прямое подключение")
-	if !isSelftest() {
-		initNotifications(systray)
-	}
-
+	initNotifications(systray)
 	menu := app.NewMenu()
 
 	// 1. Status header
