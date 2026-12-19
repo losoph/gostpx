@@ -309,3 +309,61 @@ func TestUpdateFile_BackupFailure(t *testing.T) {
 		t.Errorf("config was modified despite backup failure: %s", string(after))
 	}
 }
+
+func TestUpdateProfilesAndDeletion(t *testing.T) {
+	doc := []byte(`version = 1
+mode = "sysproxy"
+active_profile = "work"
+
+[profiles.work]
+type = "socks5"
+host = "1.2.3.4"
+port = 1080
+
+[profiles.home]
+type = "http"
+host = "5.6.7.8"
+port = 8080
+
+[sysproxy]
+http_listen = "127.0.0.1:8080"
+socks_listen = "127.0.0.1:1080"
+`)
+
+	// 1. Update work profile host and port
+	updates := map[string]any{
+		"profiles.work.host": "9.9.9.9",
+		"profiles.work.port": 1088,
+	}
+	updated, err := UpdateBytes(doc, updates)
+	if err != nil {
+		t.Fatalf("UpdateBytes failed: %v", err)
+	}
+	if !strings.Contains(string(updated), `host = "9.9.9.9"`) {
+		t.Errorf("host not updated: %s", string(updated))
+	}
+	if !strings.Contains(string(updated), `port = 1088`) {
+		t.Errorf("port not updated: %s", string(updated))
+	}
+
+	// 2. Delete home profile
+	delDoc, err := DeleteProfileBytes(updated, "home")
+	if err != nil {
+		t.Fatalf("DeleteProfileBytes failed: %v", err)
+	}
+	if strings.Contains(string(delDoc), "profiles.home") {
+		t.Errorf("profiles.home should be removed, got: %s", string(delDoc))
+	}
+	if !strings.Contains(string(delDoc), "profiles.work") {
+		t.Errorf("profiles.work should be preserved, got: %s", string(delDoc))
+	}
+
+	// Parse to verify valid TOML and schema
+	cfg, err := Parse(delDoc)
+	if err != nil {
+		t.Fatalf("parsed delDoc failed: %v", err)
+	}
+	if cfg.ActiveProfile != "work" || cfg.Proxy.Host != "9.9.9.9" || cfg.Proxy.Port != 1088 {
+		t.Errorf("unexpected parsed config: %+v", cfg)
+	}
+}

@@ -212,7 +212,7 @@ func (s *Session) cancelReconnectLocked() {
 func (s *Session) handleConfigReload(newCfg *config.Config, requiresRestart bool) {
 	s.mu.Lock()
 	credPath := config.CredentialsPath(s.configPath)
-	currPass, _ := config.LoadPassword(credPath)
+	currPass, _ := config.LoadProfilePassword(credPath, newCfg.ActiveProfileName())
 
 	// If credentials changed as well, mark restart required
 	if currPass != s.plainSecret {
@@ -481,9 +481,9 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 		}
 	}
 
-	// 3. Load credentials (ADR-011)
+	// 3. Load credentials (ADR-011, ADR-023)
 	credPath := config.CredentialsPath(s.configPath)
-	plainSecret, err := config.LoadPassword(credPath)
+	plainSecret, err := config.LoadProfilePassword(credPath, cfg.ActiveProfileName())
 	if err != nil {
 		if origSnap != nil {
 			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, nil, err.Error())

@@ -609,13 +609,20 @@ var setCmd = &cobra.Command{
 			return newCLIError(ExitGeneralError, err)
 		}
 
-		// Password goes to credentials.toml, never to config.toml (ADR-011).
+		// Password goes to credentials.toml, never to config.toml (ADR-011, ADR-023).
 		// A URL without a password clears it, so a new proxy never gets the old one.
-		if err := config.SavePassword(config.CredentialsPath(configPath), plainPass); err != nil {
+		activeProfile := cfg.ActiveProfileName()
+		if activeProfile == "" {
+			activeProfile = "default"
+		}
+		if err := config.SaveProfilePassword(config.CredentialsPath(configPath), activeProfile, plainPass); err != nil {
 			return newCLIError(ExitGeneralError, fmt.Errorf("сохранение пароля: %w", err))
 		}
 
 		cfg.Proxy = pCfg
+		if cfg.Profiles != nil {
+			cfg.Profiles[activeProfile] = pCfg
+		}
 		if err := config.Save(configPath, cfg); err != nil {
 			return newCLIError(ExitGeneralError, fmt.Errorf("сохранение конфига: %w", err))
 		}
@@ -685,7 +692,7 @@ var testCmd = &cobra.Command{
 		defer cancel()
 
 		credPath := config.CredentialsPath(configPath)
-		plainSecret, _ := config.LoadPassword(credPath)
+		plainSecret, _ := config.LoadProfilePassword(credPath, cfg.ActiveProfileName())
 
 		rtt, err := engine.VerifyUpstream(ctx, cfg.Proxy, plainSecret, 5*time.Second)
 		if err != nil {

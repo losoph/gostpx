@@ -1009,3 +1009,208 @@ func TestMiddleware_PassesWailsRuntimeToNext(t *testing.T) {
 		t.Fatalf("unexpected body: %s", rr.Body.String())
 	}
 }
+
+func TestSettingsProfiles_CreateSwitchDelete(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.toml")
+	credPath := config.CredentialsPath(configPath)
+
+	initialTOML := `version = 1
+mode = "sysproxy"
+active_profile = "work"
+
+[profiles.work]
+type = "socks5"
+host = "work.example.com"
+port = 1080
+user = "workuser"
+
+[ui]
+config_writable = true
+`
+	if err := os.WriteFile(configPath, []byte(initialTOML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveProfilePassword(credPath, "work", "worksecret"); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := APIHandler(configPath, "")
+
+	// 1. GET /api/settings should return activeProfile="work" and work profile
+	rrGet := httptest.NewRecorder()
+	handler.ServeHTTP(rrGet, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	if rrGet.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rrGet.Code)
+	}
+	var getResp SettingsData
+	if err := json.Unmarshal(rrGet.Body.Bytes(), &getResp); err != nil {
+		t.Fatal(err)
+	}
+	if getResp.ActiveProfile != "work" {
+		t.Errorf("expected active_profile 'work', got %q", getResp.ActiveProfile)
+	}
+	if len(getResp.Profiles) != 1 || getResp.Profiles[0].Name != "work" || !getResp.Profiles[0].HasPassword {
+		t.Errorf("unexpected profiles: %+v", getResp.Profiles)
+	}
+
+	// 2. Save a new profile "home" with password
+	saveHome := SaveSettingsRequest{
+		ActiveProfile:   "home",
+		ProxyType:       "http",
+		ProxyHost:       "home.example.com",
+		ProxyPort:       8080,
+		ProxyUser:       "homeuser",
+		Password:        "homesecret",
+		PasswordChanged: true,
+	}
+	bodyHome, _ := json.Marshal(saveHome)
+	rrHome := httptest.NewRecorder()
+	handler.ServeHTTP(rrHome, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(bodyHome)))
+	if rrHome.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rrHome.Code, rrHome.Body.String())
+	}
+
+	// Verify both profiles exist in config and credentials
+	cfg, _, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ActiveProfile != "home" {
+		t.Errorf("expected active_profile 'home', got %q", cfg.ActiveProfile)
+	}
+	if len(cfg.Profiles) != 2 {
+		t.Fatalf("expected 2 profiles, got %d", len(cfg.Profiles))
+	}
+	allPwds, err := config.LoadAllPasswords(credPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allPwds["work"] != "worksecret" || allPwds["home"] != "homesecret" {
+		t.Errorf("expected passwords preserved, got: %+v", allPwds)
+	}
+
+	// 3. Delete profile "home"
+	delHome := SaveSettingsRequest{
+		DeleteProfile: "home",
+	}
+	bodyDel, _ := json.Marshal(delHome)
+	rrDel := httptest.NewRecorder()
+	handler.ServeHTTP(rrDel, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(bodyDel)))
+	if rrDel.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rrDel.Code, rrDel.Body.String())
+	}
+
+	// Verify home deleted, active profile switched to work
+	cfgAfterDel, _, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgAfterDel.ActiveProfile != "work" {
+		t.Errorf("expected active_profile reset to 'work', got %q", cfgAfterDel.ActiveProfile)
+	}
+	if _, ok := cfgAfterDel.Profiles["home"]; ok {
+		t.Errorf("profile 'home' should have been deleted")
+	}
+	allPwdsAfterDel, _ := config.LoadAllPasswords(credPath)
+	if _, ok := allPwdsAfterDel["home"]; ok {
+		t.Errorf("password for 'home' should have been deleted")
+	}
+}
+
+func TestSettingsProfiles_Validation(t *testing.T) {
+	configDir := t.TempDir()
+	configPath := filepath.Join(configDir, "config.toml")
+
+	initial := config.DefaultConfig()
+	initial.ActiveProfile = "default"
+	if err := config.Save(configPath, initial); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := APIHandler(configPath, "")
+
+	// 1. Invalid active profile name
+	badSave := SaveSettingsRequest{
+		ActiveProfile: "bad.name",
+		ProxyType:     "socks5",
+		ProxyHost:     "127.0.0.1",
+		ProxyPort:     1080,
+	}
+	body, _ := json.Marshal(badSave)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(body)))
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for bad profile name, got %d", rr.Code)
+	}
+
+	// 2. Delete sole profile
+	delSole := SaveSettingsRequest{
+		DeleteProfile: "default",
+	}
+	bodyDel, _ := json.Marshal(delSole)
+	rrDel := httptest.NewRecorder()
+	handler.ServeHTTP(rrDel, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(bodyDel)))
+	if rrDel.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 when deleting sole profile, got %d", rrDel.Code)
+	}
+
+	// 3. Delete invalid profile name
+	delBad := SaveSettingsRequest{
+		DeleteProfile: "bad.profile!",
+	}
+	bodyBadDel, _ := json.Marshal(delBad)
+	rrBadDel := httptest.NewRecorder()
+	handler.ServeHTTP(rrBadDel, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(bodyBadDel)))
+	if rrBadDel.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 when deleting invalid profile name, got %d", rrBadDel.Code)
+	}
+}
+
+func TestSettingsProfiles_MultiProfileSave(t *testing.T) {
+	configDir := t.TempDir()
+	configPath := filepath.Join(configDir, "config.toml")
+
+	initial := config.DefaultConfig()
+	initial.ActiveProfile = "default"
+	if err := config.Save(configPath, initial); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := APIHandler(configPath, "")
+
+	// Save active profile "work" and additional profile "home" simultaneously
+	saveMulti := SaveSettingsRequest{
+		ActiveProfile: "work",
+		ProxyType:     "socks5",
+		ProxyHost:     "10.0.0.1",
+		ProxyPort:     1080,
+		Profiles: map[string]ProfileDTO{
+			"home": {
+				Type: "http",
+				Host: "192.168.1.1",
+				Port: 8080,
+			},
+		},
+	}
+	body, _ := json.Marshal(saveMulti)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewReader(body)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	cfg, _, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ActiveProfile != "work" {
+		t.Errorf("expected active profile 'work', got %q", cfg.ActiveProfile)
+	}
+	if len(cfg.Profiles) < 2 {
+		t.Fatalf("expected at least 2 profiles, got %d", len(cfg.Profiles))
+	}
+	if cfg.Profiles["home"].Host != "192.168.1.1" {
+		t.Errorf("expected home host '192.168.1.1', got %q", cfg.Profiles["home"].Host)
+	}
+}

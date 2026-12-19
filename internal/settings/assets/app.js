@@ -1,4 +1,6 @@
 let originalData = null;
+let profilesMap = new Map();
+let currentProfileName = '';
 let clearPasswordFlag = false;
 let passwordChanged = false;
 let storedDnsDoh = '';
@@ -9,6 +11,39 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btn-check').addEventListener('click', checkConnection);
   document.getElementById('settings-form').addEventListener('submit', saveSettings);
   document.getElementById('btn-cancel').addEventListener('click', closeWindow);
+  document.getElementById('btn-new-profile').addEventListener('click', showNewProfilePanel);
+  document.getElementById('btn-cancel-new-profile').addEventListener('click', hideNewProfilePanel);
+  document.getElementById('btn-confirm-new-profile').addEventListener('click', confirmCreateProfile);
+  document.getElementById('new_profile_name').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      confirmCreateProfile();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      hideNewProfilePanel();
+    }
+  });
+
+  document.getElementById('btn-delete-profile').addEventListener('click', showDeleteProfilePanel);
+  document.getElementById('btn-cancel-delete').addEventListener('click', hideDeleteProfilePanel);
+  document.getElementById('btn-confirm-delete').addEventListener('click', confirmDeleteProfile);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const newPanel = document.getElementById('new-profile-panel');
+      const delPanel = document.getElementById('delete-profile-panel');
+      if (newPanel && !newPanel.classList.contains('hidden')) {
+        hideNewProfilePanel();
+      } else if (delPanel && !delPanel.classList.contains('hidden')) {
+        hideDeleteProfilePanel();
+      }
+    }
+  });
+
+  document.getElementById('profile_select').addEventListener('change', (e) => {
+    switchProfile(e.target.value);
+  });
+
   document.getElementById('btn-clear-password').addEventListener('click', () => {
     clearPasswordFlag = true;
     passwordChanged = true;
@@ -32,70 +67,192 @@ document.addEventListener('DOMContentLoaded', () => {
   ['proxy_type', 'proxy_host', 'proxy_port', 'proxy_user'].forEach(id => {
     const el = document.getElementById(id);
     if (el) {
-      el.addEventListener('input', onProxyFieldsChanged);
-      el.addEventListener('change', onProxyFieldsChanged);
+      el.addEventListener('input', syncCurrentProfileInMemory);
+      el.addEventListener('change', syncCurrentProfileInMemory);
     }
   });
 });
 
-function isProxyChanged() {
-  if (!originalData) return false;
-  const currentType = document.getElementById('proxy_type').value;
-  const currentHost = document.getElementById('proxy_host').value.trim();
-  const currentPort = parseInt(document.getElementById('proxy_port').value, 10) || 0;
-  const currentUser = document.getElementById('proxy_user').value.trim();
-
-  const origType = originalData.proxy_type || 'socks5';
-  const origHost = (originalData.proxy_host || '').trim();
-  const origPort = originalData.proxy_port || 0;
-  const origUser = (originalData.proxy_user || '').trim();
-
-  return currentType !== origType ||
-         currentHost !== origHost ||
-         currentPort !== origPort ||
-         currentUser !== origUser;
+function syncCurrentProfileInMemory() {
+  if (!currentProfileName || !profilesMap.has(currentProfileName)) return;
+  const p = profilesMap.get(currentProfileName);
+  p.type = document.getElementById('proxy_type').value;
+  p.host = document.getElementById('proxy_host').value.trim();
+  p.port = parseInt(document.getElementById('proxy_port').value, 10) || 0;
+  p.user = document.getElementById('proxy_user').value.trim();
 }
 
-function onProxyFieldsChanged() {
+function switchProfile(newName) {
+  if (newName === currentProfileName) return;
+  // Sync changes from old profile before switching
+  syncCurrentProfileInMemory();
+  selectProfile(newName);
+}
+
+function selectProfile(name) {
+  currentProfileName = name;
+  const selectEl = document.getElementById('profile_select');
+  selectEl.value = name;
+
+  const p = profilesMap.get(name) || {
+    name,
+    type: 'socks5',
+    host: '',
+    port: 1080,
+    user: '',
+    has_password: false
+  };
+
+  document.getElementById('proxy_type').value = p.type || 'socks5';
+  document.getElementById('proxy_host').value = p.host || '';
+  document.getElementById('proxy_port').value = p.port || '';
+  document.getElementById('proxy_user').value = p.user || '';
+
   const pwdInput = document.getElementById('proxy_password');
   const clearBtn = document.getElementById('btn-clear-password');
-  const hintEl = document.getElementById('proxy-changed-hint');
+  pwdInput.value = '';
+  passwordChanged = false;
+  clearPasswordFlag = false;
 
-  if (isProxyChanged()) {
-    pwdInput.value = '';
-    pwdInput.placeholder = 'пароль';
-    passwordChanged = false;
-    clearPasswordFlag = false;
-    if (clearBtn) clearBtn.classList.add('hidden');
-    if (hintEl) {
-      hintEl.textContent = 'Прокси изменён — введите пароль нового прокси (если он нужен)';
-      hintEl.classList.remove('hidden');
-    }
+  if (p.has_password) {
+    pwdInput.placeholder = '••••••••';
+    clearBtn.classList.remove('hidden');
   } else {
-    if (!passwordChanged) {
-      if (originalData && originalData.has_password) {
-        pwdInput.placeholder = '••••••••';
-        if (clearBtn) clearBtn.classList.remove('hidden');
-      } else {
-        pwdInput.placeholder = 'пароль';
-        if (clearBtn) clearBtn.classList.add('hidden');
-      }
+    pwdInput.placeholder = 'пароль';
+    clearBtn.classList.add('hidden');
+  }
+
+  const deleteBtn = document.getElementById('btn-delete-profile');
+  if (deleteBtn) {
+    deleteBtn.disabled = profilesMap.size <= 1;
+  }
+  hideNewProfilePanel();
+  hideDeleteProfilePanel();
+}
+
+function showNewProfilePanel() {
+  hideDeleteProfilePanel();
+  const panel = document.getElementById('new-profile-panel');
+  const input = document.getElementById('new_profile_name');
+  const errEl = document.getElementById('new-profile-error');
+  input.value = '';
+  errEl.textContent = '';
+  errEl.classList.add('hidden');
+  panel.classList.remove('hidden');
+  input.focus();
+}
+
+function hideNewProfilePanel() {
+  const panel = document.getElementById('new-profile-panel');
+  panel.classList.add('hidden');
+  const errEl = document.getElementById('new-profile-error');
+  errEl.textContent = '';
+  errEl.classList.add('hidden');
+}
+
+function confirmCreateProfile() {
+  const input = document.getElementById('new_profile_name');
+  const errEl = document.getElementById('new-profile-error');
+  const name = input.value.trim();
+
+  if (!name) {
+    errEl.textContent = 'Укажите имя профиля.';
+    errEl.classList.remove('hidden');
+    input.focus();
+    return;
+  }
+  if (!/^[a-zA-Z0-9_-]{1,32}$/.test(name)) {
+    errEl.textContent = 'Имя может содержать только латинские буквы, цифры, _, - (до 32 символов).';
+    errEl.classList.remove('hidden');
+    input.focus();
+    return;
+  }
+  if (profilesMap.has(name)) {
+    errEl.textContent = `Профиль "${name}" уже существует.`;
+    errEl.classList.remove('hidden');
+    input.focus();
+    return;
+  }
+
+  // Save current profile edits in memory
+  syncCurrentProfileInMemory();
+
+  const newP = {
+    name: name,
+    type: 'socks5',
+    host: '',
+    port: 1080,
+    user: '',
+    has_password: false
+  };
+  profilesMap.set(name, newP);
+
+  const selectEl = document.getElementById('profile_select');
+  const opt = document.createElement('option');
+  opt.value = name;
+  opt.textContent = name;
+  selectEl.appendChild(opt);
+
+  hideNewProfilePanel();
+  selectProfile(name);
+  document.getElementById('proxy_host').focus();
+}
+
+function showDeleteProfilePanel() {
+  hideNewProfilePanel();
+  if (profilesMap.size <= 1) {
+    showSaveStatus('Нельзя удалить единственный профиль.', true);
+    return;
+  }
+  const panel = document.getElementById('delete-profile-panel');
+  const target = document.getElementById('delete-profile-target');
+  target.textContent = `"${currentProfileName}"`;
+  panel.classList.remove('hidden');
+}
+
+function hideDeleteProfilePanel() {
+  const panel = document.getElementById('delete-profile-panel');
+  panel.classList.add('hidden');
+}
+
+async function confirmDeleteProfile() {
+  if (profilesMap.size <= 1) {
+    hideDeleteProfilePanel();
+    showSaveStatus('Нельзя удалить единственный профиль.', true);
+    return;
+  }
+  const toDelete = currentProfileName;
+  hideDeleteProfilePanel();
+
+  const deleteBtn = document.getElementById('btn-delete-profile');
+  deleteBtn.disabled = true;
+  showSaveStatus('Удаление профиля…', false);
+
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        delete_profile: toDelete
+      })
+    });
+    const result = await res.json();
+    if (!res.ok || !result.success) {
+      throw new Error(result.error || `HTTP ${res.status}`);
     }
-    if (hintEl && hintEl.textContent !== 'Пароль прежнего прокси сброшен') {
-      hintEl.classList.add('hidden');
-      hintEl.textContent = '';
-    }
+    showSaveStatus(`Профиль "${toDelete}" удалён`, false, true);
+    await loadSettings();
+  } catch (err) {
+    console.error('Delete profile failed:', err);
+    showSaveStatus(`Ошибка: ${err.message}`, true);
+  } finally {
+    deleteBtn.disabled = false;
   }
 }
 
 async function loadSettings() {
   passwordChanged = false;
   clearPasswordFlag = false;
-  const hintEl = document.getElementById('proxy-changed-hint');
-  if (hintEl && hintEl.textContent !== 'Пароль прежнего прокси сброшен') {
-    hintEl.classList.add('hidden');
-    hintEl.textContent = '';
-  }
   try {
     const res = await fetch('/api/settings');
     if (!res.ok) {
@@ -104,11 +261,46 @@ async function loadSettings() {
     const data = await res.json();
     originalData = data;
 
-    document.getElementById('mode').value = data.mode || 'sysproxy';
-    document.getElementById('proxy_type').value = data.proxy_type || 'socks5';
-    document.getElementById('proxy_host').value = data.proxy_host || '';
-    document.getElementById('proxy_port').value = data.proxy_port || '';
-    document.getElementById('proxy_user').value = data.proxy_user || '';
+    // Load profiles
+    profilesMap.clear();
+    const selectEl = document.getElementById('profile_select');
+    selectEl.innerHTML = '';
+
+    if (Array.isArray(data.profiles) && data.profiles.length > 0) {
+      data.profiles.forEach(p => {
+        profilesMap.set(p.name, { ...p });
+        const opt = document.createElement('option');
+        opt.value = p.name;
+        opt.textContent = p.name;
+        selectEl.appendChild(opt);
+      });
+    } else {
+      const defName = data.active_profile || 'default';
+      const defP = {
+        name: defName,
+        type: data.proxy_type || 'socks5',
+        host: data.proxy_host || '',
+        port: data.proxy_port || 1080,
+        user: data.proxy_user || '',
+        has_password: !!data.has_password
+      };
+      profilesMap.set(defName, defP);
+      const opt = document.createElement('option');
+      opt.value = defName;
+      opt.textContent = defName;
+      selectEl.appendChild(opt);
+    }
+
+    const activeName = (data.active_profile && profilesMap.has(data.active_profile))
+      ? data.active_profile
+      : profilesMap.keys().next().value;
+
+    selectProfile(activeName);
+
+    const modeEl = document.getElementById('mode');
+    if (modeEl) {
+      modeEl.value = data.mode || 'sysproxy';
+    }
     storedDnsDoh = data.dns_doh || '';
     const dohEl = document.getElementById('dns_doh');
     if (dohEl) {
@@ -116,23 +308,12 @@ async function loadSettings() {
     }
     document.getElementById('autostart').checked = !!data.autostart;
 
-    const pwdInput = document.getElementById('proxy_password');
-    const clearBtn = document.getElementById('btn-clear-password');
     const credErrEl = document.getElementById('credentials-error');
     if (data.credentials_error) {
-      credErrEl.textContent = `⚠ Ошибка чтения пароля: ${data.credentials_error}`;
+      credErrEl.textContent = `⚠ Ошибка чтения паролей: ${data.credentials_error}`;
       credErrEl.classList.remove('hidden');
-      pwdInput.placeholder = 'ошибка чтения';
-      clearBtn.classList.add('hidden');
     } else {
       credErrEl.classList.add('hidden');
-      if (data.has_password) {
-        pwdInput.placeholder = '••••••••';
-        clearBtn.classList.remove('hidden');
-      } else {
-        pwdInput.placeholder = 'пароль';
-        clearBtn.classList.add('hidden');
-      }
     }
 
     if (!data.config_writable) {
@@ -155,6 +336,12 @@ function disableInputs(disabled) {
   document.getElementById('proxy_password').disabled = disabled;
   document.getElementById('btn-clear-password').disabled = disabled;
   document.getElementById('btn-save').disabled = disabled;
+  document.getElementById('btn-new-profile').disabled = disabled;
+  document.getElementById('btn-delete-profile').disabled = disabled;
+  ['new_profile_name', 'btn-confirm-new-profile', 'btn-cancel-new-profile', 'btn-confirm-delete', 'btn-cancel-delete'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = disabled;
+  });
 }
 
 async function checkConnection() {
@@ -167,6 +354,7 @@ async function checkConnection() {
   const type = document.getElementById('proxy_type').value;
   const user = document.getElementById('proxy_user').value.trim();
   const password = document.getElementById('proxy_password').value;
+  const profile = currentProfileName;
 
   if (!host || isNaN(port) || port <= 0) {
     statusEl.className = 'status-indicator error';
@@ -179,6 +367,7 @@ async function checkConnection() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        profile,
         type,
         host,
         port,
@@ -207,8 +396,23 @@ async function saveSettings(e) {
   saveBtn.disabled = true;
   showSaveStatus('Сохранение…', false);
 
+  syncCurrentProfileInMemory();
+
+  const profilesObj = {};
+  for (const [name, p] of profilesMap.entries()) {
+    profilesObj[name] = {
+      type: p.type || 'socks5',
+      host: p.host || '',
+      port: p.port || 1080,
+      user: p.user || ''
+    };
+  }
+
+  const modeEl = document.getElementById('mode');
   const payload = {
-    mode: document.getElementById('mode').value,
+    active_profile: currentProfileName,
+    profiles: profilesObj,
+    mode: modeEl ? modeEl.value : 'sysproxy',
     proxy_type: document.getElementById('proxy_type').value,
     proxy_host: document.getElementById('proxy_host').value.trim(),
     proxy_port: parseInt(document.getElementById('proxy_port').value, 10) || 0,
@@ -230,26 +434,7 @@ async function saveSettings(e) {
     if (!res.ok || !result.success) {
       throw new Error(result.error || `HTTP ${res.status}`);
     }
-    const hintEl = document.getElementById('proxy-changed-hint');
-    if (result.password_cleared) {
-      showSaveStatus('Пароль прежнего прокси сброшен', false, true);
-      if (hintEl) {
-        hintEl.textContent = 'Пароль прежнего прокси сброшен';
-        hintEl.classList.remove('hidden');
-        setTimeout(() => {
-          if (hintEl.textContent === 'Пароль прежнего прокси сброшен') {
-            hintEl.classList.add('hidden');
-            hintEl.textContent = '';
-          }
-        }, 3000);
-      }
-    } else {
-      showSaveStatus('Сохранено ✓', false, true);
-      if (hintEl) {
-        hintEl.classList.add('hidden');
-        hintEl.textContent = '';
-      }
-    }
+    showSaveStatus('Сохранено ✓', false, true);
     setTimeout(() => {
       loadSettings();
     }, 500);

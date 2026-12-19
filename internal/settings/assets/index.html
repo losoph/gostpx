@@ -13,17 +13,50 @@
     </div>
 
     <form id="settings-form">
-      <!-- Section: Mode -->
+      <input type="hidden" id="mode" name="mode" value="sysproxy">
+
+      <!-- Section: Profiles -->
       <div class="card">
-        <h3>Режим работы</h3>
-        <div class="form-group">
-          <label for="mode">Режим:</label>
-          <select id="mode" name="mode">
-            <option value="sysproxy">sysproxy — Системный прокси</option>
-            <option value="tun" disabled>tun — Весь трафик (Phase 3)</option>
-            <option value="off">off — Прямое подключение</option>
-          </select>
-          <div class="note">⚠ Режим tun недоступен (требуется фоновый демон, Phase 3).</div>
+        <h3>Профиль прокси</h3>
+        <div class="form-row profile-row">
+          <div class="form-group flex-2">
+            <label for="profile_select">Выбор профиля:</label>
+            <select id="profile_select" name="active_profile"></select>
+          </div>
+          <div class="form-group flex-1 profile-actions">
+            <label>&nbsp;</label>
+            <div class="button-group">
+              <button type="button" id="btn-new-profile" class="btn btn-secondary">Новый…</button>
+              <button type="button" id="btn-delete-profile" class="btn btn-secondary" title="Удалить выбранный профиль">Удалить</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inline New Profile Panel -->
+        <div id="new-profile-panel" class="profile-inline-panel hidden">
+          <div class="form-row">
+            <div class="form-group flex-2">
+              <label for="new_profile_name">Имя нового профиля (латиница, цифры, _, -):</label>
+              <input type="text" id="new_profile_name" placeholder="например, work или vps" maxlength="32" autocomplete="off">
+            </div>
+            <div class="form-group flex-1 profile-actions">
+              <label>&nbsp;</label>
+              <div class="button-group">
+                <button type="button" id="btn-confirm-new-profile" class="btn btn-primary">Создать</button>
+                <button type="button" id="btn-cancel-new-profile" class="btn btn-secondary">Отмена</button>
+              </div>
+            </div>
+          </div>
+          <div id="new-profile-error" class="field-error hidden"></div>
+        </div>
+
+        <!-- Inline Delete Profile Confirmation Panel -->
+        <div id="delete-profile-panel" class="profile-inline-panel delete-panel hidden">
+          <div class="delete-confirm-text">Удалить профиль <strong id="delete-profile-target"></strong>?</div>
+          <div class="button-group">
+            <button type="button" id="btn-confirm-delete" class="btn btn-danger">Удалить</button>
+            <button type="button" id="btn-cancel-delete" class="btn btn-secondary">Отмена</button>
+          </div>
         </div>
       </div>
 

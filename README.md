@@ -95,7 +95,7 @@ go test -race -tags gostpxtest ./internal/...
 
 ## Статус проекта
 
-**v0.2.0** — Phase 2 закрыта: режим `sysproxy` для macOS и Windows с треем и CLI. Следующая — Phase 5 (смена сети, сверка охвата). Linux не поддерживается. Разработка режима `tun` с системным драйвером отложена ([ADR-017](docs/DECISIONS.md#adr-017)).
+**v0.3.0 — безопасность зависимостей и цепочка поставки:** Go 1.27.5, стабильный Wails v3.1.0, обновлённый SSH-модуль, проверка уязвимостей и attestation релизных артефактов ([ADR-024](docs/DECISIONS.md#adr-024)). Phase 2 остаётся закрытой; следующая — Phase 5 (смена сети, сверка охвата). Linux не поддерживается. Разработка режима `tun` с системным драйвером отложена ([ADR-017](docs/DECISIONS.md#adr-017)).
 
 Чего нет сознательно:
 - Kill-switch, списков обхода (bypass), заворачивания IPv6, выбора схемы DNS ([ADR-008](docs/DECISIONS.md#adr-008));
@@ -106,7 +106,7 @@ go test -race -tags gostpxtest ./internal/...
 
 - [LIMITATIONS.md](docs/LIMITATIONS.md) — точный охват трафика (нормативный документ)
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — архитектура, компоненты, границы привилегий
-- [DECISIONS.md](docs/DECISIONS.md) — журнал архитектурных решений (ADR-001…022)
+- [DECISIONS.md](docs/DECISIONS.md) — журнал архитектурных решений (ADR-001…024)
 - [CONFIG.md](docs/CONFIG.md) — спецификация конфигурации и безопасное хранение пароля
 - [CLI.md](docs/CLI.md) — спецификация командной строки и работа без GUI
 - [ROADMAP.md](docs/ROADMAP.md) — дорожная карта проекта и текущий статус

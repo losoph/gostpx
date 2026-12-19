@@ -98,3 +98,50 @@ func TestLoadPassword_TightenPermissionsError(t *testing.T) {
 		t.Fatalf("expected tighten credentials permissions error, got: %v", err)
 	}
 }
+
+func TestProfileCredentialsRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), CredentialsFileName)
+
+	// Save two profile passwords
+	if err := SaveProfilePassword(path, "work", "secretWork"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveProfilePassword(path, "home", "secretHome"); err != nil {
+		t.Fatal(err)
+	}
+
+	pwWork, err := LoadProfilePassword(path, "work")
+	if err != nil || pwWork != "secretWork" {
+		t.Fatalf("work password: got %q, %v", pwWork, err)
+	}
+	pwHome, err := LoadProfilePassword(path, "home")
+	if err != nil || pwHome != "secretHome" {
+		t.Fatalf("home password: got %q, %v", pwHome, err)
+	}
+
+	all, err := LoadAllPasswords(path)
+	if err != nil || len(all) != 2 || all["work"] != "secretWork" || all["home"] != "secretHome" {
+		t.Fatalf("all passwords mismatch: %v, %v", all, err)
+	}
+
+	// Delete work password
+	if err := SaveProfilePassword(path, "work", ""); err != nil {
+		t.Fatal(err)
+	}
+	pwWorkAfter, _ := LoadProfilePassword(path, "work")
+	if pwWorkAfter != "" {
+		t.Fatalf("expected empty work password, got %q", pwWorkAfter)
+	}
+	pwHomeAfter, _ := LoadProfilePassword(path, "home")
+	if pwHomeAfter != "secretHome" {
+		t.Fatalf("expected home password preserved, got %q", pwHomeAfter)
+	}
+
+	// Delete home password -> file should be deleted
+	if err := SaveProfilePassword(path, "home", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("credentials file should be removed when all passwords cleared, got: %v", err)
+	}
+}

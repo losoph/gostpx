@@ -11,7 +11,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/losoph/gostpx/internal/autostart"
@@ -22,41 +25,62 @@ import (
 //go:embed assets/*
 var Assets embed.FS
 
-var autostartSyncFn = autostart.Sync
+var (
+	autostartSyncFn  = autostart.Sync
+	saveMu           sync.Mutex
+	profileNameRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+)
+
+func isValidProfileName(name string) bool {
+	return profileNameRegex.MatchString(name)
+}
 
 // AssetsFS returns an fs.FS rooted at the assets directory.
 func AssetsFS() (fs.FS, error) {
 	return fs.Sub(Assets, "assets")
 }
 
+// ProfileDTO represents profile information returned to the frontend.
+type ProfileDTO struct {
+	Name        string `json:"name,omitempty"`
+	Type        string `json:"type"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	User        string `json:"user"`
+	HasPassword bool   `json:"has_password,omitempty"`
+}
+
 // SettingsData represents the payload returned to the frontend.
 type SettingsData struct {
-	Mode             string `json:"mode"`
-	Autostart        bool   `json:"autostart"`
-	Autoconnect      bool   `json:"autoconnect"`
-	ProxyType        string `json:"proxy_type"`
-	ProxyHost        string `json:"proxy_host"`
-	ProxyPort        int    `json:"proxy_port"`
-	ProxyUser        string `json:"proxy_user"`
-	HasPassword      bool   `json:"has_password"`
-	CredentialsError string `json:"credentials_error,omitempty"`
-	DNSDoH           string `json:"dns_doh"`
-	ConfigWritable   bool   `json:"config_writable"`
+	ActiveProfile    string       `json:"active_profile"`
+	Profiles         []ProfileDTO `json:"profiles"`
+	Mode             string       `json:"mode,omitempty"`
+	Autostart        bool         `json:"autostart"`
+	ProxyType        string       `json:"proxy_type"`
+	ProxyHost        string       `json:"proxy_host"`
+	ProxyPort        int          `json:"proxy_port"`
+	ProxyUser        string       `json:"proxy_user"`
+	HasPassword      bool         `json:"has_password"`
+	CredentialsError string       `json:"credentials_error,omitempty"`
+	DNSDoH           string       `json:"dns_doh"`
+	ConfigWritable   bool         `json:"config_writable"`
 }
 
 // SaveSettingsRequest represents the payload received from the frontend on save.
 type SaveSettingsRequest struct {
-	Mode            string `json:"mode"`
-	Autostart       bool   `json:"autostart"`
-	Autoconnect     bool   `json:"autoconnect"`
-	ProxyType       string `json:"proxy_type"`
-	ProxyHost       string `json:"proxy_host"`
-	ProxyPort       int    `json:"proxy_port"`
-	ProxyUser       string `json:"proxy_user"`
-	Password        string `json:"password"`
-	PasswordChanged bool   `json:"password_changed"`
-	ClearPassword   bool   `json:"clear_password"`
-	DNSDoH          string `json:"dns_doh"`
+	ActiveProfile   string                `json:"active_profile,omitempty"`
+	DeleteProfile   string                `json:"delete_profile,omitempty"`
+	Profiles        map[string]ProfileDTO `json:"profiles,omitempty"`
+	Mode            string                `json:"mode,omitempty"`
+	Autostart       bool                  `json:"autostart"`
+	ProxyType       string                `json:"proxy_type"`
+	ProxyHost       string                `json:"proxy_host"`
+	ProxyPort       int                   `json:"proxy_port"`
+	ProxyUser       string                `json:"proxy_user"`
+	Password        string                `json:"password"`
+	PasswordChanged bool                  `json:"password_changed"`
+	ClearPassword   bool                  `json:"clear_password"`
+	DNSDoH          string                `json:"dns_doh"`
 }
 
 // Options defines settings handler options.
@@ -68,6 +92,7 @@ type Options struct {
 
 // CheckRequest represents a proxy connectivity check request.
 type CheckRequest struct {
+	Profile         string `json:"profile,omitempty"`
 	Type            string `json:"type"`
 	Host            string `json:"host"`
 	Port            int    `json:"port"`
@@ -171,22 +196,51 @@ func handleGetSettings(w http.ResponseWriter, r *http.Request, configPath string
 	}
 
 	credPath := config.CredentialsPath(configPath)
-	pwd, credErr := config.LoadPassword(credPath)
-	hasPassword := pwd != ""
+	allPasswords, credErr := config.LoadAllPasswords(credPath)
 	var credErrStr string
 	if credErr != nil {
 		credErrStr = credErr.Error()
 	}
 
+	activeName := cfg.ActiveProfileName()
+	allProfiles := cfg.GetAllProfiles()
+
+	var pNames []string
+	for name := range allProfiles {
+		pNames = append(pNames, name)
+	}
+	sort.Strings(pNames)
+
+	var profileDTOs []ProfileDTO
+	for _, name := range pNames {
+		p := allProfiles[name]
+		hasPwd := allPasswords != nil && allPasswords[name] != ""
+		profileDTOs = append(profileDTOs, ProfileDTO{
+			Name:        name,
+			Type:        p.Type,
+			Host:        p.Host,
+			Port:        p.Port,
+			User:        p.User,
+			HasPassword: hasPwd,
+		})
+	}
+
+	activeProxy := cfg.Proxy
+	if p, ok := allProfiles[activeName]; ok {
+		activeProxy = p
+	}
+	hasActivePwd := allPasswords != nil && allPasswords[activeName] != ""
+
 	data := SettingsData{
+		ActiveProfile:    activeName,
+		Profiles:         profileDTOs,
 		Mode:             cfg.Mode,
 		Autostart:        cfg.Autostart,
-		Autoconnect:      cfg.Autoconnect,
-		ProxyType:        cfg.Proxy.Type,
-		ProxyHost:        cfg.Proxy.Host,
-		ProxyPort:        cfg.Proxy.Port,
-		ProxyUser:        cfg.Proxy.User,
-		HasPassword:      hasPassword,
+		ProxyType:        activeProxy.Type,
+		ProxyHost:        activeProxy.Host,
+		ProxyPort:        activeProxy.Port,
+		ProxyUser:        activeProxy.User,
+		HasPassword:      hasActivePwd,
 		CredentialsError: credErrStr,
 		DNSDoH:           cfg.DNS.DoH,
 		ConfigWritable:   cfg.UI.ConfigWritable,
@@ -197,6 +251,9 @@ func handleGetSettings(w http.ResponseWriter, r *http.Request, configPath string
 }
 
 func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+
 	configPath := opts.ConfigPath
 	currentExec := opts.CurrentExec
 	var req SaveSettingsRequest
@@ -248,7 +305,10 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 
 	var credMode os.FileMode = 0600
 	if fi, err := os.Stat(credPath); err == nil && fi.Mode().IsRegular() {
-		credMode = fi.Mode().Perm()
+		credMode = fi.Mode().Perm() & 0600
+	}
+	if credMode == 0 {
+		credMode = 0600
 	}
 
 	rollbackConfig := func() error {
@@ -276,10 +336,10 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 	rollbackCred := func() error {
 		var errs []string
 		if credExisted {
-			if err := os.WriteFile(credPath, credBackup, credMode); err != nil {
+			if err := os.WriteFile(credPath, credBackup, 0600); err != nil {
 				errs = append(errs, fmt.Sprintf("restore credentials: %v", err))
 			} else {
-				_ = os.Chmod(credPath, credMode)
+				_ = os.Chmod(credPath, 0600)
 			}
 		} else {
 			if err := os.Remove(credPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -339,38 +399,169 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 		return
 	}
 
+	// 2b. Handle profile deletion if requested
+	if req.DeleteProfile != "" {
+		delName := req.DeleteProfile
+		if !isValidProfileName(delName) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "некорректное имя профиля"})
+			return
+		}
+		if len(cfg.Profiles) <= 1 {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "нельзя удалить единственный профиль"})
+			return
+		}
+
+		rawDoc, err := os.ReadFile(configPath)
+		if err != nil {
+			errMsg := applyRollback(err)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": errMsg})
+			return
+		}
+
+		newDoc, err := config.DeleteProfileBytes(rawDoc, delName)
+		if err != nil {
+			errMsg := applyRollback(err)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": errMsg})
+			return
+		}
+
+		activeProfile := cfg.ActiveProfileName()
+		activeChanged := (activeProfile == delName)
+		if activeChanged {
+			var names []string
+			for name := range cfg.Profiles {
+				if name != delName {
+					names = append(names, name)
+				}
+			}
+			sort.Strings(names)
+			remaining := "default"
+			if len(names) > 0 {
+				remaining = names[0]
+				for _, n := range names {
+					if n == "default" {
+						remaining = "default"
+						break
+					}
+				}
+			}
+			activeProfile = remaining
+			updates := map[string]any{
+				"active_profile": activeProfile,
+			}
+			if newP, ok := cfg.Profiles[activeProfile]; ok {
+				updates["proxy.type"] = newP.Type
+				updates["proxy.host"] = newP.Host
+				updates["proxy.port"] = newP.Port
+				updates["proxy.user"] = newP.User
+			}
+			newDoc, err = config.UpdateBytes(newDoc, updates)
+			if err != nil {
+				errMsg := applyRollback(err)
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": errMsg})
+				return
+			}
+		}
+
+		// Delete credentials for deleted profile
+		if err := config.SaveProfilePassword(credPath, delName, ""); err != nil {
+			errMsg := applyRollback(fmt.Errorf("удаление пароля профиля: %w", err))
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": errMsg})
+			return
+		}
+
+		// Atomic write config
+		tmpFile := configPath + ".tmp"
+		if err := os.WriteFile(tmpFile, newDoc, configMode); err != nil {
+			errMsg := applyRollback(err)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": errMsg})
+			return
+		}
+		if err := os.Rename(tmpFile, configPath); err != nil {
+			_ = os.Remove(tmpFile)
+			errMsg := applyRollback(err)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": errMsg})
+			return
+		}
+
+		if opts.OnSaved != nil {
+			opts.OnSaved(activeChanged)
+		}
+
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "deleted_profile": delName, "active_profile": activeProfile})
+		return
+	}
+
+	profileName := req.ActiveProfile
+	if profileName == "" {
+		profileName = cfg.ActiveProfileName()
+	}
+	if profileName == "" {
+		profileName = "default"
+	}
+	if !isValidProfileName(profileName) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "некорректное имя профиля"})
+		return
+	}
+
 	// 3. Prepare surgical in-place updates map
 	updates := map[string]any{
-		"mode":       req.Mode,
-		"autostart":  req.Autostart,
+		"autostart":      req.Autostart,
+		"active_profile": profileName,
+		fmt.Sprintf("profiles.%s.type", profileName): req.ProxyType,
+		fmt.Sprintf("profiles.%s.host", profileName): req.ProxyHost,
+		fmt.Sprintf("profiles.%s.port", profileName): req.ProxyPort,
+		fmt.Sprintf("profiles.%s.user", profileName): req.ProxyUser,
 		"proxy.type": req.ProxyType,
 		"proxy.host": req.ProxyHost,
 		"proxy.port": req.ProxyPort,
 		"proxy.user": req.ProxyUser,
 	}
+	if len(req.Profiles) > 0 {
+		for pName, pData := range req.Profiles {
+			if !isValidProfileName(pName) || pName == profileName {
+				continue
+			}
+			updates[fmt.Sprintf("profiles.%s.type", pName)] = pData.Type
+			updates[fmt.Sprintf("profiles.%s.host", pName)] = pData.Host
+			updates[fmt.Sprintf("profiles.%s.port", pName)] = pData.Port
+			updates[fmt.Sprintf("profiles.%s.user", pName)] = pData.User
+		}
+	}
+	if req.Mode != "" {
+		updates["mode"] = req.Mode
+	}
 	if strings.TrimSpace(req.DNSDoH) != "" {
 		updates["dns.doh"] = req.DNSDoH
 	}
 
-	proxyIdentityChanged := cfg != nil && (cfg.Proxy.Type != req.ProxyType ||
-		cfg.Proxy.Host != req.ProxyHost ||
-		cfg.Proxy.Port != req.ProxyPort ||
-		cfg.Proxy.User != req.ProxyUser)
-
-	// 4. Update password in credentials.toml (ADR-011)
-	// A proxy change without a re-entered password clears credentials.toml so a new proxy never gets the old one.
+	// 4. Update password in credentials.toml (ADR-011, ADR-023)
 	var saveCredErr error
 	passwordCleared := false
 	if req.ClearPassword {
-		saveCredErr = config.SavePassword(credPath, "")
+		saveCredErr = config.SaveProfilePassword(credPath, profileName, "")
 		passwordCleared = true
 	} else if req.PasswordChanged && req.Password != "" {
-		saveCredErr = config.SavePassword(credPath, req.Password)
-	} else if proxyIdentityChanged {
-		// An emptied field on the same proxy is not a request to clear (that is
-		// ClearPassword); on a changed proxy the old password must not carry over.
-		saveCredErr = config.SavePassword(credPath, "")
-		passwordCleared = true
+		saveCredErr = config.SaveProfilePassword(credPath, profileName, req.Password)
 	}
 
 	if saveCredErr != nil {
@@ -411,11 +602,20 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 	if cfg == nil {
 		changedProxy = true
 	} else {
-		if cfg.Mode != req.Mode ||
-			cfg.Proxy.Type != req.ProxyType ||
-			cfg.Proxy.Host != req.ProxyHost ||
-			cfg.Proxy.Port != req.ProxyPort ||
-			cfg.Proxy.User != req.ProxyUser {
+		var curP config.ProxyConfig
+		hasP := false
+		if cfg.Profiles != nil {
+			curP, hasP = cfg.Profiles[profileName]
+		}
+		if !hasP {
+			curP = cfg.Proxy
+		}
+		if cfg.ActiveProfileName() != profileName ||
+			curP.Type != req.ProxyType ||
+			curP.Host != req.ProxyHost ||
+			curP.Port != req.ProxyPort ||
+			curP.User != req.ProxyUser ||
+			(req.Mode != "" && cfg.Mode != req.Mode) {
 			changedProxy = true
 		}
 	}
@@ -461,19 +661,30 @@ func handleCheckConnection(w http.ResponseWriter, r *http.Request, configPath st
 
 	cfg, _, _ := config.Load(configPath)
 
+	pName := req.Profile
+	if pName == "" && cfg != nil {
+		pName = cfg.ActiveProfileName()
+	}
+
 	if host == "" || port <= 0 {
 		if cfg != nil {
+			targetProxy := cfg.Proxy
+			if pName != "" && cfg.Profiles != nil {
+				if prof, ok := cfg.Profiles[pName]; ok {
+					targetProxy = prof
+				}
+			}
 			if host == "" {
-				host = cfg.Proxy.Host
+				host = targetProxy.Host
 			}
 			if port <= 0 {
-				port = cfg.Proxy.Port
+				port = targetProxy.Port
 			}
 			if proxyType == "" {
-				proxyType = cfg.Proxy.Type
+				proxyType = targetProxy.Type
 			}
 			if user == "" {
-				user = cfg.Proxy.User
+				user = targetProxy.User
 			}
 		}
 	}
@@ -491,20 +702,20 @@ func handleCheckConnection(w http.ResponseWriter, r *http.Request, configPath st
 		return
 	}
 
-	var proxyDiffers bool
-	if cfg != nil && (cfg.Proxy.Host != "" || cfg.Proxy.Port > 0) {
-		proxyDiffers = cfg.Proxy.Type != proxyType ||
-			cfg.Proxy.Host != host ||
-			cfg.Proxy.Port != port ||
-			cfg.Proxy.User != user
-	}
-
 	var plainSecret string
 	if req.PasswordChanged {
 		plainSecret = req.Password
-	} else if !proxyDiffers {
+	} else {
 		credPath := config.CredentialsPath(configPath)
-		plainSecret, _ = config.LoadPassword(credPath)
+		pwd, err := config.LoadProfilePassword(credPath, pName)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(CheckResponse{
+				OK:    false,
+				Error: fmt.Sprintf("ошибка чтения пароля: %v", err),
+			})
+			return
+		}
+		plainSecret = pwd
 	}
 
 	pCfg := config.ProxyConfig{

@@ -101,6 +101,21 @@ Chrome/Edge да, WinHTTP и часть .NET нет, SOCKS5 системно н�
 
 ---
 
+## Релиз v0.3.0 — безопасность зависимостей и цепочка поставки
+
+- [x] Go 1.27.5 и стабильный Wails v3.1.0; миграция без изменений UI-кода
+- [x] `golang.org/x/crypto` v0.62.0 закрывает достижимые GO-2026-6354/6355
+- [x] `go mod verify` и `govulncheck` в release CI
+- [x] GitHub Actions закреплены по SHA, права токена минимизированы
+- [x] `go-modules.txt`, расширенный `SHA256SUMS` и Build Provenance attestation
+- [x] Приватный репозиторий перенесён в Google Drive; публичное зеркало отделено
+- [x] macOS package.sh собирает и подписывает bundle в чистом local staging
+- [x] Рецензия диффа CodeRabbit: 3 замечания исправлены
+- [ ] Коммит и push main
+- [ ] Тег `v0.3.0` после отдельного разрешения владельца
+
+---
+
 ## Phase 3 — Демон и TUN на macOS (~2–3 нед) — ОТЛОЖЕНА
 
 > **Отложена [ADR-017](DECISIONS.md#adr-017) (2026-09-28).** Охват расширяется

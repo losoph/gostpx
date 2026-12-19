@@ -53,22 +53,38 @@ type mibTcp6RowOwnerPid struct {
 
 // Take captures established TCP connections for the current user on Windows.
 func Take(ctx context.Context) ([]Conn, error) {
-	if err := ctx.Err(); err != nil {
+	snap, err := TakeSnapshot(ctx)
+	if err != nil {
 		return nil, err
+	}
+	return snap.Conns, nil
+}
+
+// TakeSnapshot captures established TCP connections for the current user on Windows,
+// counting connections owned by inaccessible (elevated/system) processes in Skipped.
+func TakeSnapshot(ctx context.Context) (Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
 	}
 
 	procCache := make(map[int]string)
 	var conns []Conn
+	var skipped int
 
 	// 1. IPv4 table
 	buf4, err := getTcpTable(afInet)
 	if err != nil {
-		return nil, err
+		return Snapshot{}, err
 	}
 	if len(buf4) >= 4 {
 		numEntries := *(*uint32)(unsafe.Pointer(&buf4[0]))
 		rowSize := int(unsafe.Sizeof(mibTcpRowOwnerPid{}))
 		for i := 0; i < int(numEntries); i++ {
+			if i%64 == 0 {
+				if err := ctx.Err(); err != nil {
+					return Snapshot{}, err
+				}
+			}
 			offset := 4 + i*rowSize
 			if offset+rowSize > len(buf4) {
 				break
@@ -80,7 +96,10 @@ func Take(ctx context.Context) ([]Conn, error) {
 
 			procName := getProcessName(int(row.dwOwningPid), procCache)
 			if procName == "" {
-				// Inaccessible process (another user or system service); skip
+				// Inaccessible process (elevated, another user, or system service)
+				if row.dwOwningPid > 0 {
+					skipped++
+				}
 				continue
 			}
 
@@ -110,11 +129,19 @@ func Take(ctx context.Context) ([]Conn, error) {
 	}
 
 	// 2. IPv6 table
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
 	buf6, err := getTcpTable(afInet6)
 	if err == nil && len(buf6) >= 4 {
 		numEntries := *(*uint32)(unsafe.Pointer(&buf6[0]))
 		rowSize := int(unsafe.Sizeof(mibTcp6RowOwnerPid{}))
 		for i := 0; i < int(numEntries); i++ {
+			if i%64 == 0 {
+				if err := ctx.Err(); err != nil {
+					return Snapshot{}, err
+				}
+			}
 			offset := 4 + i*rowSize
 			if offset+rowSize > len(buf6) {
 				break
@@ -126,6 +153,9 @@ func Take(ctx context.Context) ([]Conn, error) {
 
 			procName := getProcessName(int(row.dwOwningPid), procCache)
 			if procName == "" {
+				if row.dwOwningPid > 0 {
+					skipped++
+				}
 				continue
 			}
 
@@ -144,7 +174,7 @@ func Take(ctx context.Context) ([]Conn, error) {
 		}
 	}
 
-	return conns, nil
+	return Snapshot{Conns: conns, Skipped: skipped}, nil
 }
 
 func getTcpTable(family uint32) ([]byte, error) {

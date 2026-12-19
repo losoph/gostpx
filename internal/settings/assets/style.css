@@ -109,6 +109,24 @@ body {
   gap: 10px;
 }
 
+.profile-row {
+  align-items: flex-start;
+}
+
+.profile-actions {
+  justify-content: flex-end;
+}
+
+.profile-actions .button-group {
+  display: flex;
+  gap: 6px;
+}
+
+.profile-actions .btn {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
 .flex-1 { flex: 1; }
 .flex-2 { flex: 2; }
 
@@ -273,6 +291,35 @@ button:disabled {
 
 .btn-secondary:hover:not(:disabled) {
   background-color: var(--btn-secondary-hover);
+}
+
+.btn-danger {
+  background-color: var(--danger-color);
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.profile-inline-panel {
+  background-color: var(--bg-color);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-top: 6px;
+}
+
+.delete-panel {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.delete-confirm-text {
+  font-size: 13px;
+  color: var(--text-color);
 }
 
 .save-status {

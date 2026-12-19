@@ -20,8 +20,8 @@ var (
 
 // FormatValueForKey formats a Go value into a valid TOML value string for a given key.
 func FormatValueForKey(key string, val any) (string, error) {
-	switch key {
-	case "proxy.port":
+	switch {
+	case key == "proxy.port" || strings.HasSuffix(key, ".port"):
 		switch v := val.(type) {
 		case int:
 			return strconv.Itoa(v), nil
@@ -34,7 +34,7 @@ func FormatValueForKey(key string, val any) (string, error) {
 			}
 			return strconv.Itoa(n), nil
 		}
-	case "autostart", "autoconnect", "ui.config_writable":
+	case key == "autostart" || key == "autoconnect" || key == "ui.config_writable":
 		switch v := val.(type) {
 		case bool:
 			return strconv.FormatBool(v), nil
@@ -304,4 +304,107 @@ func UpdateFile(path string, updates map[string]any) error {
 	}
 
 	return nil
+}
+
+// DeleteProfileBytes removes [profiles.<profileName>] table and all its keys from the TOML document.
+func DeleteProfileBytes(doc []byte, profileName string) ([]byte, error) {
+	if profileName == "" {
+		return doc, nil
+	}
+
+	targetTable := "profiles." + profileName
+
+	bomLength := 0
+	if bytes.HasPrefix(doc, []byte("\xef\xbb\xbf")) {
+		bomLength = 3
+	}
+
+	parseData := doc[bomLength:]
+	p := unstable.Parser{KeepComments: true}
+	p.Reset(parseData)
+
+	startPos := -1
+	endPos := -1
+	inTarget := false
+	nextTableReached := false
+
+	for p.NextExpression() {
+		node := p.Expression()
+		exprEnd := bomLength + int(node.Raw.Offset+node.Raw.Length)
+
+		if node.Kind == unstable.Table {
+			var currentTable []string
+			var firstChild *unstable.Node
+			for it := node.Children(); it.Next(); {
+				curr := it.Node()
+				if firstChild == nil {
+					firstChild = curr
+				}
+				currentTable = append(currentTable, string(curr.Data))
+			}
+			tblName := strings.Join(currentTable, ".")
+			tableHeaderStart := 0
+			if firstChild != nil {
+				tableHeaderStart = bomLength + int(firstChild.Raw.Offset)
+				for tableHeaderStart > bomLength && doc[tableHeaderStart-1] != '[' {
+					tableHeaderStart--
+				}
+				if tableHeaderStart > bomLength && doc[tableHeaderStart-1] == '[' {
+					tableHeaderStart--
+				}
+			}
+
+			if tblName == targetTable {
+				inTarget = true
+				startPos = tableHeaderStart
+				endPos = tableHeaderStart
+			} else if inTarget {
+				endPos = tableHeaderStart
+				inTarget = false
+				nextTableReached = true
+				break
+			}
+		} else if inTarget {
+			valNode := node.Child()
+			nodeEnd := exprEnd
+			if valNode != nil {
+				nodeEnd = bomLength + int(valNode.Raw.Offset+valNode.Raw.Length)
+			}
+			if nodeEnd > endPos {
+				endPos = nodeEnd
+			}
+		}
+	}
+
+	if err := p.Error(); err != nil {
+		return nil, fmt.Errorf("parse toml ast: %w", err)
+	}
+
+	if startPos < 0 {
+		return doc, nil
+	}
+
+	// Adjust startPos backwards to include leading whitespace/newline
+	for startPos > bomLength && (doc[startPos-1] == ' ' || doc[startPos-1] == '\t') {
+		startPos--
+	}
+	if startPos > bomLength && doc[startPos-1] == '\n' {
+		startPos--
+		if startPos > bomLength && doc[startPos-1] == '\r' {
+			startPos--
+		}
+	}
+
+	if !nextTableReached {
+		// Target table was at EOF: advance endPos forward to include trailing newline
+		for endPos < len(doc) && doc[endPos] != '\n' {
+			endPos++
+		}
+		if endPos < len(doc) && doc[endPos] == '\n' {
+			endPos++
+		}
+	}
+
+	result := append(doc[:startPos], doc[endPos:]...)
+	return result, nil
 }

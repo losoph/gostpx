@@ -22,11 +22,20 @@ type ProcessGroup struct {
 	Samples []netip.AddrPort `json:"samples"`
 }
 
+// Snapshot holds captured connections plus metadata from the OS probe.
+type Snapshot struct {
+	Conns   []Conn
+	Skipped int // connections owned by inaccessible processes (e.g. elevated on Windows)
+}
+
 // Report holds the result of a bypass classification check.
 type Report struct {
-	Taken   time.Time      `json:"taken"`
-	Bypass  []ProcessGroup `json:"bypass"`
-	Checked int            `json:"checked"`
+	Active   bool           `json:"active"`
+	Taken    time.Time      `json:"taken"`
+	Bypass   []ProcessGroup `json:"bypass"`
+	Checked  int            `json:"checked"`
+	Skipped  int            `json:"skipped,omitempty"`
+	Warnings []string       `json:"warnings,omitempty"`
 }
 
 // Ignore specifies targets, listeners, and processes excluded from bypass reporting.
@@ -34,6 +43,22 @@ type Ignore struct {
 	Listeners []netip.AddrPort
 	ProxyIPs  []netip.Addr
 	SelfPID   int
+	SelfPIDs  []int
+}
+
+func (ig Ignore) isSelfPID(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if ig.SelfPID > 0 && pid == ig.SelfPID {
+		return true
+	}
+	for _, p := range ig.SelfPIDs {
+		if p > 0 && pid == p {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -50,6 +75,7 @@ var (
 // and produces a Report of connections bypassing the proxy.
 func Classify(conns []Conn, ignore Ignore) Report {
 	rep := Report{
+		Active:  true,
 		Taken:   time.Now(),
 		Bypass:  make([]ProcessGroup, 0),
 		Checked: len(conns),
@@ -64,7 +90,7 @@ func Classify(conns []Conn, ignore Ignore) Report {
 	groups := make(map[string]*groupData)
 
 	for _, conn := range conns {
-		if ignore.SelfPID > 0 && conn.PID == ignore.SelfPID {
+		if ignore.isSelfPID(conn.PID) {
 			continue
 		}
 		if isListener(conn, ignore.Listeners) {
@@ -125,17 +151,31 @@ func Classify(conns []Conn, ignore Ignore) Report {
 	return rep
 }
 
+// ClassifySnapshot classifies a Snapshot and attaches skipped count and warnings.
+func ClassifySnapshot(snap Snapshot, ignore Ignore, warnings []string) Report {
+	rep := Classify(snap.Conns, ignore)
+	rep.Skipped = snap.Skipped
+	if len(warnings) > 0 {
+		rep.Warnings = append([]string(nil), warnings...)
+	}
+	return rep
+}
+
 func isListener(conn Conn, listeners []netip.AddrPort) bool {
 	remoteAddr := conn.Remote.Addr().Unmap()
 	localAddr := conn.Local.Addr().Unmap()
 
 	for _, l := range listeners {
 		lAddr := l.Addr().Unmap()
-		if (lAddr.IsUnspecified() || lAddr == remoteAddr) && l.Port() == conn.Remote.Port() {
-			return true
+		if l.Port() == conn.Remote.Port() {
+			if (lAddr.IsUnspecified() && remoteAddr.IsLoopback()) || (!lAddr.IsUnspecified() && lAddr == remoteAddr) {
+				return true
+			}
 		}
-		if (lAddr.IsUnspecified() || lAddr == localAddr) && l.Port() == conn.Local.Port() {
-			return true
+		if l.Port() == conn.Local.Port() {
+			if lAddr.IsUnspecified() || lAddr == localAddr {
+				return true
+			}
 		}
 	}
 	return false

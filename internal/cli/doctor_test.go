@@ -93,32 +93,34 @@ func TestDoctorConnectionsJSON(t *testing.T) {
 		t.Fatalf("failed to save test config: %v", err)
 	}
 
-	// Substitute connwatchTake
-	origTake := connwatchTake
-	defer func() { connwatchTake = origTake }()
+	// Substitute connwatchTakeSnapshot
+	origTake := connwatchTakeSnapshot
+	defer func() { connwatchTakeSnapshot = origTake }()
 
-	connwatchTake = func(ctx context.Context) ([]connwatch.Conn, error) {
-		return []connwatch.Conn{
-			// Bypass connection from curl
-			{
-				PID:     555,
-				Process: "curl",
-				Local:   netip.MustParseAddrPort("192.168.1.5:54321"),
-				Remote:  netip.MustParseAddrPort("93.184.216.34:80"),
-			},
-			// Ignored: connection to listener
-			{
-				PID:     666,
-				Process: "browser",
-				Local:   netip.MustParseAddrPort("127.0.0.1:51234"),
-				Remote:  netip.MustParseAddrPort("127.0.0.1:8080"),
-			},
-			// Ignored: connection to upstream proxy server
-			{
-				PID:     os.Getpid(),
-				Process: "gostpx",
-				Local:   netip.MustParseAddrPort("192.168.1.5:51235"),
-				Remote:  netip.MustParseAddrPort("203.0.113.1:1080"),
+	connwatchTakeSnapshot = func(ctx context.Context) (connwatch.Snapshot, error) {
+		return connwatch.Snapshot{
+			Conns: []connwatch.Conn{
+				// Bypass connection from curl
+				{
+					PID:     555,
+					Process: "curl",
+					Local:   netip.MustParseAddrPort("192.168.1.5:54321"),
+					Remote:  netip.MustParseAddrPort("93.184.216.34:80"),
+				},
+				// Ignored: connection to listener
+				{
+					PID:     666,
+					Process: "browser",
+					Local:   netip.MustParseAddrPort("127.0.0.1:51234"),
+					Remote:  netip.MustParseAddrPort("127.0.0.1:8080"),
+				},
+				// Ignored: connection to upstream proxy server
+				{
+					PID:     os.Getpid(),
+					Process: "gostpx",
+					Local:   netip.MustParseAddrPort("192.168.1.5:51235"),
+					Remote:  netip.MustParseAddrPort("203.0.113.1:1080"),
+				},
 			},
 		}, nil
 	}
@@ -142,6 +144,10 @@ func TestDoctorConnectionsJSON(t *testing.T) {
 	var report connwatch.Report
 	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
 		t.Fatalf("failed to parse JSON report: %v, raw output: %s", err, buf.String())
+	}
+
+	if !report.Active {
+		t.Errorf("expected report.Active to be true")
 	}
 
 	if len(report.Bypass) != 1 {
@@ -168,16 +174,18 @@ func TestDoctorConnectionsText(t *testing.T) {
 	st.PID = os.Getpid()
 	_ = state.Save(filepath.Join(tmpDir, "state.json"), st)
 
-	origTake := connwatchTake
-	defer func() { connwatchTake = origTake }()
+	origTake := connwatchTakeSnapshot
+	defer func() { connwatchTakeSnapshot = origTake }()
 
-	connwatchTake = func(ctx context.Context) ([]connwatch.Conn, error) {
-		return []connwatch.Conn{
-			{
-				PID:     777,
-				Process: "testcli",
-				Local:   netip.MustParseAddrPort("192.168.1.10:50000"),
-				Remote:  netip.MustParseAddrPort("198.51.100.2:443"),
+	connwatchTakeSnapshot = func(ctx context.Context) (connwatch.Snapshot, error) {
+		return connwatch.Snapshot{
+			Conns: []connwatch.Conn{
+				{
+					PID:     777,
+					Process: "testcli",
+					Local:   netip.MustParseAddrPort("192.168.1.10:50000"),
+					Remote:  netip.MustParseAddrPort("198.51.100.2:443"),
+				},
 			},
 		}, nil
 	}
@@ -215,11 +223,11 @@ func TestDoctorConnectionsEmpty(t *testing.T) {
 	st.PID = os.Getpid()
 	_ = state.Save(filepath.Join(tmpDir, "state.json"), st)
 
-	origTake := connwatchTake
-	defer func() { connwatchTake = origTake }()
+	origTake := connwatchTakeSnapshot
+	defer func() { connwatchTakeSnapshot = origTake }()
 
-	connwatchTake = func(ctx context.Context) ([]connwatch.Conn, error) {
-		return []connwatch.Conn{}, nil
+	connwatchTakeSnapshot = func(ctx context.Context) (connwatch.Snapshot, error) {
+		return connwatch.Snapshot{Conns: []connwatch.Conn{}}, nil
 	}
 
 	buf := new(bytes.Buffer)
@@ -241,5 +249,42 @@ func TestDoctorConnectionsEmpty(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "мимо прокси соединений не видно") {
 		t.Errorf("expected 'мимо прокси соединений не видно', got: %s", out)
+	}
+}
+
+func TestDoctorConnectionsSkippedAndWarnings(t *testing.T) {
+	tmpDir := setupDoctorTestConfigDir(t)
+
+	st := state.DefaultState()
+	st.ActiveSession = true
+	st.PID = os.Getpid()
+	_ = state.Save(filepath.Join(tmpDir, "state.json"), st)
+
+	origTake := connwatchTakeSnapshot
+	defer func() { connwatchTakeSnapshot = origTake }()
+
+	connwatchTakeSnapshot = func(ctx context.Context) (connwatch.Snapshot, error) {
+		return connwatch.Snapshot{
+			Conns:   []connwatch.Conn{},
+			Skipped: 5,
+		}, nil
+	}
+
+	buf := new(bytes.Buffer)
+	RootCmd.SetOut(buf)
+	RootCmd.SetErr(buf)
+	RootCmd.SetArgs([]string{"doctor", "--connections"})
+
+	doctorConnections = false
+	doctorJSON = false
+
+	err := RootCmd.Execute()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "5 соединений недоступно для проверки (повышенные права)") {
+		t.Errorf("expected skipped warning, got: %s", out)
 	}
 }

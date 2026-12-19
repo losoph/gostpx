@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,16 +33,18 @@ const (
 
 // Config represents the complete gostpx configuration file (config.toml).
 type Config struct {
-	Version     int            `toml:"version"`
-	Mode        string         `toml:"mode"`
-	Autostart   bool           `toml:"autostart"`
-	Autoconnect bool           `toml:"autoconnect"`
-	Proxy       ProxyConfig    `toml:"proxy"`
-	DNS         DNSConfig      `toml:"dns"`
-	Sysproxy    SysproxyConfig `toml:"sysproxy"`
-	Health      HealthConfig   `toml:"health"`
-	Log         LogConfig      `toml:"log"`
-	UI          UIConfig       `toml:"ui"`
+	Version       int                    `toml:"version"`
+	Mode          string                 `toml:"mode,omitempty"`
+	Autostart     bool                   `toml:"autostart"`
+	Autoconnect   bool                   `toml:"autoconnect"`
+	ActiveProfile string                 `toml:"active_profile,omitempty"`
+	Profiles      map[string]ProxyConfig `toml:"profiles,omitempty"`
+	Proxy         ProxyConfig            `toml:"proxy,omitempty"`
+	DNS           DNSConfig              `toml:"dns"`
+	Sysproxy      SysproxyConfig         `toml:"sysproxy"`
+	Health        HealthConfig           `toml:"health"`
+	Log           LogConfig              `toml:"log"`
+	UI            UIConfig               `toml:"ui"`
 }
 
 type ProxyConfig struct {
@@ -130,6 +133,24 @@ func DefaultConfig() *Config {
 	}
 }
 
+// ActiveProfileName returns the active profile name, defaulting to "default".
+func (c *Config) ActiveProfileName() string {
+	if c.ActiveProfile != "" {
+		return c.ActiveProfile
+	}
+	return "default"
+}
+
+// GetAllProfiles returns a map of all profiles, creating a virtual "default" profile from Proxy if needed.
+func (c *Config) GetAllProfiles() map[string]ProxyConfig {
+	if len(c.Profiles) > 0 {
+		return c.Profiles
+	}
+	return map[string]ProxyConfig{
+		"default": c.Proxy,
+	}
+}
+
 // ProbeDuration parses Health.ProbeInterval or returns the default 60s.
 func (c *Config) ProbeDuration() time.Duration {
 	if c.Health.ProbeInterval == "" {
@@ -189,6 +210,24 @@ func Parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("decode toml: %w", err)
 	}
 
+	if cfg.Mode == "" {
+		cfg.Mode = ModeSysproxy
+	}
+
+	if len(cfg.Profiles) > 0 {
+		if cfg.ActiveProfile == "" {
+			var names []string
+			for name := range cfg.Profiles {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			cfg.ActiveProfile = names[0]
+		}
+		if p, ok := cfg.Profiles[cfg.ActiveProfile]; ok {
+			cfg.Proxy = p
+		}
+	}
+
 	return cfg, nil
 }
 
@@ -221,6 +260,13 @@ func Save(path string, cfg *Config) error {
 	if existingData, err := os.ReadFile(path); err == nil {
 		bakPath := path + ".bak"
 		_ = os.WriteFile(bakPath, existingData, 0600)
+	}
+
+	// Synchronize cfg.Proxy with active profile
+	if len(cfg.Profiles) > 0 {
+		if p, ok := cfg.Profiles[cfg.ActiveProfile]; ok {
+			cfg.Proxy = p
+		}
 	}
 
 	var buf bytes.Buffer
@@ -275,30 +321,81 @@ func Validate(cfg *Config, source ...[]byte) []Issue {
 		})
 	}
 
-	// Proxy validation
-	switch cfg.Proxy.Type {
-	case ProxyTypeSOCKS5, ProxyTypeHTTP, ProxyTypeSSH:
-		// ok
-	default:
-		addIssue(Issue{
-			Field:   "proxy.type",
-			Message: fmt.Sprintf("unsupported proxy type %q (allowed: socks5, http, ssh)", cfg.Proxy.Type),
-		})
-	}
-
-	if cfg.Proxy.Host == "" && cfg.Mode != ModeOff {
-		addIssue(Issue{
-			Field:   "proxy.host",
-			Message: "proxy host cannot be empty when mode is not 'off'",
-		})
-	}
-
-	if cfg.Proxy.Port < 1 || cfg.Proxy.Port > 65535 {
-		if cfg.Mode != ModeOff || cfg.Proxy.Port != 0 {
+	// Proxy and Profiles validation
+	if len(cfg.Profiles) > 0 {
+		if cfg.ActiveProfile == "" {
 			addIssue(Issue{
-				Field:   "proxy.port",
-				Message: fmt.Sprintf("invalid proxy port %d (must be between 1 and 65535)", cfg.Proxy.Port),
+				Field:   "active_profile",
+				Message: "active_profile cannot be empty",
 			})
+		} else if _, ok := cfg.Profiles[cfg.ActiveProfile]; !ok {
+			addIssue(Issue{
+				Field:   "active_profile",
+				Message: fmt.Sprintf("active profile %q not found in profiles", cfg.ActiveProfile),
+			})
+		}
+
+		for name, p := range cfg.Profiles {
+			switch p.Type {
+			case ProxyTypeSOCKS5, ProxyTypeHTTP, ProxyTypeSSH:
+				// ok
+			default:
+				field := fmt.Sprintf("profiles.%s.type", name)
+				if name == cfg.ActiveProfile {
+					field = "proxy.type"
+				}
+				addIssue(Issue{
+					Field:   field,
+					Message: fmt.Sprintf("unsupported proxy type %q (allowed: socks5, http, ssh)", p.Type),
+				})
+			}
+
+			if name == cfg.ActiveProfile && cfg.Mode != ModeOff {
+				if p.Host == "" {
+					addIssue(Issue{
+						Field:   "proxy.host",
+						Message: "proxy host cannot be empty when mode is not 'off'",
+					})
+				}
+				if p.Port < 1 || p.Port > 65535 {
+					addIssue(Issue{
+						Field:   "proxy.port",
+						Message: fmt.Sprintf("invalid proxy port %d (must be between 1 and 65535)", p.Port),
+					})
+				}
+			} else if p.Port != 0 && (p.Port < 1 || p.Port > 65535) {
+				addIssue(Issue{
+					Field:   fmt.Sprintf("profiles.%s.port", name),
+					Message: fmt.Sprintf("invalid proxy port %d (must be between 1 and 65535)", p.Port),
+				})
+			}
+		}
+	} else {
+		// Legacy proxy validation
+		switch cfg.Proxy.Type {
+		case ProxyTypeSOCKS5, ProxyTypeHTTP, ProxyTypeSSH:
+			// ok
+		default:
+			addIssue(Issue{
+				Field:   "proxy.type",
+				Message: fmt.Sprintf("unsupported proxy type %q (allowed: socks5, http, ssh)", cfg.Proxy.Type),
+			})
+		}
+
+		if cfg.Proxy.Host == "" && cfg.Mode != ModeOff {
+			addIssue(Issue{
+				Field:   "proxy.host",
+				Message: "proxy host cannot be empty when mode is not 'off'",
+			})
+		}
+
+		if cfg.Proxy.Port < 1 || cfg.Proxy.Port > 65535 {
+			if cfg.Mode != ModeOff || cfg.Proxy.Port != 0 {
+				addIssue(Issue{
+					Field:   "proxy.port",
+					Message: fmt.Sprintf("invalid proxy port %d (must be between 1 and 65535)", cfg.Proxy.Port),
+				})
+			}
 		}
 	}
 

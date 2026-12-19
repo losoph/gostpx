@@ -10,21 +10,42 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
   LDFLAGS_VERSION: -X github.com/losoph/gostpx/internal/cli.Version=${{ inputs.tag || github.ref_name }}
 
 jobs:
+  security:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Verify modules and scan reachable vulnerabilities
+        run: |
+          go mod verify
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+          GOOS=windows CGO_ENABLED=0 "$(go env GOPATH)/bin/govulncheck" ./...
+
   windows:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -60,10 +81,11 @@ jobs:
             done
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
           path: dist/*
+          if-no-files-found: error
 
       - name: Build smoke binary (with -tags gostpxtest)
         run: |
@@ -72,19 +94,21 @@ jobs:
             -ldflags="-H windowsgui -s -w $LDFLAGS_VERSION" \
             -o smoke-windows/gostpxw-smoke.exe ./cmd/gostpxw
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-smoke
           path: smoke-windows/gostpxw-smoke.exe
+          if-no-files-found: error
 
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -131,15 +155,17 @@ jobs:
           lipo -create -output work/smoke/gostpx work/smoke/gostpx-amd64 work/smoke/gostpx-arm64
           ./build/darwin/package.sh work/smoke/gostpx "${TAG}" work/smoke/gostpx-smoke.app "${{ github.run_number }}" smoke-dist/gostpx-macos-smoke.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos
           path: dist/gostpx-macos-universal.zip
+          if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-smoke
           path: smoke-dist/gostpx-macos-smoke.zip
+          if-no-files-found: error
 
   smoke-macos:
     needs: [macos]
@@ -148,11 +174,12 @@ jobs:
         os: [macos-15-intel, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-smoke
           path: smoke-dist
@@ -171,11 +198,12 @@ jobs:
     needs: [windows]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-smoke
           path: smoke-windows
@@ -185,26 +213,34 @@ jobs:
           powershell -ExecutionPolicy Bypass -File .\build\windows\smoke.ps1 smoke-windows\gostpxw-smoke.exe
 
   publish:
-    needs: [windows, macos, smoke-macos, smoke-windows]
+    needs: [security, windows, macos, smoke-macos, smoke-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos
           path: dist
 
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Prepare release files
         run: |
           # Safety check: fail if any smoke bundle was downloaded into dist
           if ls dist/*smoke* 1>/dev/null 2>&1; then
@@ -213,6 +249,7 @@ jobs:
           fi
 
           cp config.example.toml dist/
+          go list -m all > dist/go-modules.txt
 
           RELEASE_FILES=(
             dist/gostpx-macos-universal.zip
@@ -221,6 +258,7 @@ jobs:
             dist/gostpxw-windows-amd64.exe
             dist/gostpxw-windows-arm64.exe
             dist/config.example.toml
+            dist/go-modules.txt
           )
 
           for f in "${RELEASE_FILES[@]}"; do
@@ -230,8 +268,28 @@ jobs:
             fi
           done
 
-          (cd dist && sha256sum gostpx-macos-universal.zip gostpx-windows-amd64.exe gostpx-windows-arm64.exe gostpxw-windows-amd64.exe gostpxw-windows-arm64.exe config.example.toml > SHA256SUMS)
-          RELEASE_FILES+=(dist/SHA256SUMS)
+          (cd dist && sha256sum gostpx-macos-universal.zip gostpx-windows-amd64.exe gostpx-windows-arm64.exe gostpxw-windows-amd64.exe gostpxw-windows-arm64.exe config.example.toml go-modules.txt > SHA256SUMS)
+
+      - name: Attest public release artifacts
+        if: github.repository == 'losoph/gostpx'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RELEASE_FILES=(
+            dist/gostpx-macos-universal.zip
+            dist/gostpx-windows-amd64.exe
+            dist/gostpx-windows-arm64.exe
+            dist/gostpxw-windows-amd64.exe
+            dist/gostpxw-windows-arm64.exe
+            dist/config.example.toml
+            dist/go-modules.txt
+            dist/SHA256SUMS
+          )
           ls -la dist
 
           prerelease=""

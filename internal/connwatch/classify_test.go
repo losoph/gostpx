@@ -318,3 +318,78 @@ func TestClassifyGroupingAndLimits(t *testing.T) {
 		t.Errorf("expected 1 sample for git, got %d", len(gitGroup.Samples))
 	}
 }
+
+func TestClassifyWildcardListener(t *testing.T) {
+	wildcardListener := netip.MustParseAddrPort("0.0.0.0:443")
+	ignore := Ignore{
+		Listeners: []netip.AddrPort{wildcardListener},
+		SelfPIDs:  []int{1000, 2000},
+	}
+
+	// 1. External connection to port 443 — MUST be detected as bypass, NOT masked by wildcard listener!
+	externalConn := Conn{
+		PID:     500,
+		Process: "badapp",
+		Local:   netip.MustParseAddrPort("192.168.1.5:54321"),
+		Remote:  netip.MustParseAddrPort("93.184.216.34:443"),
+	}
+	rep := Classify([]Conn{externalConn}, ignore)
+	if len(rep.Bypass) != 1 {
+		t.Fatalf("expected bypass for external conn to port 443 with wildcard listener, got %d bypasses", len(rep.Bypass))
+	}
+
+	// 2. Local loopback connection to listener on port 443 — should be ignored
+	loopbackConn := Conn{
+		PID:     600,
+		Process: "browser",
+		Local:   netip.MustParseAddrPort("127.0.0.1:54322"),
+		Remote:  netip.MustParseAddrPort("127.0.0.1:443"),
+	}
+	rep = Classify([]Conn{loopbackConn}, ignore)
+	if len(rep.Bypass) != 0 {
+		t.Fatalf("expected loopback connection to listener 443 to be ignored, got %d bypasses", len(rep.Bypass))
+	}
+
+	// 3. Self PID in SelfPIDs slice should be ignored
+	selfConn1 := Conn{
+		PID:     1000,
+		Process: "gostpx",
+		Local:   netip.MustParseAddrPort("192.168.1.5:54323"),
+		Remote:  netip.MustParseAddrPort("93.184.216.34:443"),
+	}
+	selfConn2 := Conn{
+		PID:     2000,
+		Process: "gostpx-tray",
+		Local:   netip.MustParseAddrPort("192.168.1.5:54324"),
+		Remote:  netip.MustParseAddrPort("93.184.216.34:443"),
+	}
+	rep = Classify([]Conn{selfConn1, selfConn2}, ignore)
+	if len(rep.Bypass) != 0 {
+		t.Fatalf("expected SelfPIDs to be ignored, got %d bypasses", len(rep.Bypass))
+	}
+}
+
+func TestClassifySnapshot(t *testing.T) {
+	snap := Snapshot{
+		Conns: []Conn{
+			{
+				PID:     500,
+				Process: "curl",
+				Local:   netip.MustParseAddrPort("192.168.1.5:50000"),
+				Remote:  netip.MustParseAddrPort("93.184.216.34:80"),
+			},
+		},
+		Skipped: 3,
+	}
+	warnings := []string{"test warning"}
+	rep := ClassifySnapshot(snap, Ignore{}, warnings)
+	if !rep.Active {
+		t.Errorf("expected Active=true")
+	}
+	if rep.Skipped != 3 {
+		t.Errorf("expected Skipped=3, got %d", rep.Skipped)
+	}
+	if len(rep.Warnings) != 1 || rep.Warnings[0] != "test warning" {
+		t.Errorf("expected Warnings=['test warning'], got %v", rep.Warnings)
+	}
+}

@@ -52,3 +52,27 @@ func TestRestartPendingOnConfigReload(t *testing.T) {
 		t.Errorf("expected pending config to have new proxy host 5.6.7.8, got: %s", sess.PendingConfig().Proxy.Host)
 	}
 }
+
+func TestSessionReload_ProfilePassword(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.toml")
+	statePath := filepath.Join(tmpDir, "state.json")
+
+	initialCfg := config.DefaultConfig()
+	initialCfg.ActiveProfile = "work"
+	_ = config.Save(configPath, initialCfg)
+	_ = config.SaveProfilePassword(config.CredentialsPath(configPath), "work", "workpass")
+	_ = config.SaveProfilePassword(config.CredentialsPath(configPath), "home", "homepass")
+
+	sess := New(configPath, statePath)
+	sess.active = false
+	sess.cfg = initialCfg
+
+	homeCfg := *initialCfg
+	homeCfg.ActiveProfile = "home"
+	sess.handleConfigReload(&homeCfg, true)
+
+	if sess.plainSecret != "homepass" {
+		t.Errorf("expected plainSecret to be 'homepass', got %q", sess.plainSecret)
+	}
+}

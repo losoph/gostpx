@@ -12,6 +12,15 @@ import (
 
 // Take captures the current established TCP connections for the current user using lsof.
 func Take(ctx context.Context) ([]Conn, error) {
+	snap, err := TakeSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Conns, nil
+}
+
+// TakeSnapshot captures the current established TCP connections for the current user using lsof.
+func TakeSnapshot(ctx context.Context) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
@@ -21,10 +30,14 @@ func Take(ctx context.Context) ([]Conn, error) {
 	if err != nil {
 		// When lsof finds 0 matching connections, it exits with exit code 1.
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 && len(out) == 0 {
-			return []Conn{}, nil
+			return Snapshot{Conns: []Conn{}}, nil
 		}
-		return nil, err
+		return Snapshot{}, err
 	}
 
-	return ParseLsofBytes(out)
+	conns, err := ParseLsofBytes(out)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Conns: conns}, nil
 }

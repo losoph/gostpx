@@ -5,12 +5,10 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
-	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
-	"strconv"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -196,6 +194,55 @@ func runTray() {
 
 	menu.AddSeparator()
 
+	// 6c. Profiles submenu (ADR-023)
+	profilesMenu := menu.AddSubmenu("Профиль…")
+	initCfg := cfg
+	if initCfg == nil {
+		initCfg = config.DefaultConfig()
+	}
+	initAll := initCfg.GetAllProfiles()
+	initActive := initCfg.ActiveProfileName()
+	initNames := make([]string, 0, len(initAll))
+	for name := range initAll {
+		initNames = append(initNames, name)
+	}
+	sort.Strings(initNames)
+	for _, name := range initNames {
+		profName := name
+		label := profName
+		if profName == initActive {
+			label = "✓ " + profName
+		}
+		pItem := profilesMenu.Add(label)
+		if profName == initActive {
+			pItem.SetEnabled(false)
+		} else {
+			pItem.OnClick(func(ctx *application.Context) {
+				updates := map[string]any{
+					"active_profile": profName,
+				}
+				if p, ok := initAll[profName]; ok {
+					updates["proxy.type"] = p.Type
+					updates["proxy.host"] = p.Host
+					updates["proxy.port"] = p.Port
+					updates["proxy.user"] = p.User
+				}
+				if err := config.UpdateFile(configPath, updates); err != nil {
+					return
+				}
+				if sess.IsActive() {
+					if restartHandler != nil {
+						restartHandler()
+					}
+				} else if refreshUI != nil {
+					refreshUI(false)
+				}
+			})
+		}
+	}
+
+	menu.AddSeparator()
+
 	// 7. Normative coverage lines from LIMITATIONS.md (ADR-020)
 	coverage := menu.AddSubmenu("Охват…")
 	for _, item := range session.SysproxyCoverageItems() {
@@ -203,8 +250,6 @@ func runTray() {
 		cItem := coverage.Add(label)
 		cItem.SetEnabled(false)
 	}
-	tunItem := coverage.Add("⚠ режим tun: недоступен (нужен демон, Phase 3)")
-	tunItem.SetEnabled(false)
 	coverage.AddSeparator()
 	checkBypassItem := coverage.Add("Проверить, кто идёт мимо прокси…")
 	checkBypassItem.OnClick(func(ctx *application.Context) {
@@ -288,7 +333,72 @@ func runTray() {
 		}()
 	}
 
+	var (
+		lastActiveProf = initActive
+		lastProfNames  = strings.Join(initNames, ",")
+	)
+	updateProfilesMenu := func() {
+		cfg, _, err := config.Load(configPath)
+		if err != nil || cfg == nil {
+			return
+		}
+		all := cfg.GetAllProfiles()
+		active := cfg.ActiveProfileName()
+
+		names := make([]string, 0, len(all))
+		for name := range all {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		joined := strings.Join(names, ",")
+
+		if active == lastActiveProf && joined == lastProfNames {
+			return
+		}
+		lastActiveProf = active
+		lastProfNames = joined
+
+		application.InvokeAsync(func() {
+			profilesMenu.Clear()
+			for _, name := range names {
+				profName := name
+				label := profName
+				if profName == active {
+					label = "✓ " + profName
+				}
+				pItem := profilesMenu.Add(label)
+				if profName == active {
+					pItem.SetEnabled(false)
+				} else {
+					pItem.OnClick(func(ctx *application.Context) {
+						updates := map[string]any{
+							"active_profile": profName,
+						}
+						if p, ok := all[profName]; ok {
+							updates["proxy.type"] = p.Type
+							updates["proxy.host"] = p.Host
+							updates["proxy.port"] = p.Port
+							updates["proxy.user"] = p.User
+						}
+						if err := config.UpdateFile(configPath, updates); err != nil {
+							return
+						}
+						if sess.IsActive() {
+							if restartHandler != nil {
+								restartHandler()
+							}
+						} else if refreshUI != nil {
+							refreshUI(false)
+						}
+					})
+				}
+			}
+			menu.Update()
+		})
+	}
+
 	refreshUI = func(forceIP bool) {
+		updateProfilesMenu()
 		go func() {
 			st, _ := state.Load(statePath)
 
@@ -834,49 +944,35 @@ func runConnwatchCheck(app *application.App, sess *session.Session, configPath, 
 		return
 	}
 
-	cfg, _, _ := config.Load(configPath)
-	if cfg == nil {
+	var cfg *config.Config
+	var warnings []string
+	if isLocalActive {
 		cfg = sess.Config()
+	}
+	if cfg == nil {
+		var err error
+		cfg, _, err = config.Load(configPath)
+		if err != nil && cfg == nil {
+			warnings = append(warnings, fmt.Sprintf("конфиг не загружен (%v), использованы значения по умолчанию", err))
+			cfg = config.DefaultConfig()
+		}
 	}
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
 
-	ignore := connwatch.Ignore{
-		SelfPID: os.Getpid(),
-	}
+	selfPIDs := []int{os.Getpid()}
 	if isCLIActive && st.PID > 0 {
-		ignore.SelfPID = st.PID
-	}
-
-	if ap, ok := parseListenerAddr(cfg.Sysproxy.HTTPListen); ok {
-		ignore.Listeners = append(ignore.Listeners, ap)
-	}
-	if ap, ok := parseListenerAddr(cfg.Sysproxy.SOCKSListen); ok {
-		ignore.Listeners = append(ignore.Listeners, ap)
-	}
-
-	if cfg.Proxy.Host != "" {
-		if ip, err := netip.ParseAddr(cfg.Proxy.Host); err == nil {
-			ignore.ProxyIPs = append(ignore.ProxyIPs, ip)
-		} else {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			ips, err := net.DefaultResolver.LookupIP(ctx, "ip", cfg.Proxy.Host)
-			cancel()
-			if err == nil {
-				for _, ip := range ips {
-					if nip, ok := netip.AddrFromSlice(ip); ok {
-						ignore.ProxyIPs = append(ignore.ProxyIPs, nip.Unmap())
-					}
-				}
-			}
-		}
+		selfPIDs = append(selfPIDs, st.PID)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conns, err := connwatch.Take(ctx)
+	ignore, dnsWarnings := connwatch.BuildIgnore(ctx, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen, cfg.Proxy.Host, selfPIDs...)
+	warnings = append(warnings, dnsWarnings...)
+
+	snap, err := connwatch.TakeSnapshot(ctx)
 	if err != nil {
 		dialog := app.Dialog.Info()
 		dialog.SetTitle("gostpx: соединения мимо прокси")
@@ -885,71 +981,11 @@ func runConnwatchCheck(app *application.App, sess *session.Session, configPath, 
 		return
 	}
 
-	report := connwatch.Classify(conns, ignore)
-
-	var sb strings.Builder
-	if len(report.Bypass) == 0 {
-		sb.WriteString("Мимо прокси соединений не видно.\n(эвристика: соединение мимо слушателей gostpx и не в локальную сеть)")
-	} else {
-		sb.WriteString(fmt.Sprintf("Соединения мимо прокси на %s (эвристика):\n", report.Taken.Format("15:04:05")))
-		maxLines := 9
-		displayed := 0
-		for i, g := range report.Bypass {
-			if displayed >= maxLines-1 && len(report.Bypass)-i > 1 {
-				sb.WriteString(fmt.Sprintf("... и ещё %d процессов\n", len(report.Bypass)-i))
-				displayed++
-				break
-			}
-			var pidStrs []string
-			for _, pid := range g.PIDs {
-				pidStrs = append(pidStrs, strconv.Itoa(pid))
-			}
-			pidStr := strings.Join(pidStrs, ", ")
-
-			var sampleStrs []string
-			for _, s := range g.Samples {
-				sampleStrs = append(sampleStrs, s.String())
-			}
-
-			if len(sampleStrs) > 0 {
-				sb.WriteString(fmt.Sprintf("• %s (PID %s): %d соед., напр. %s\n", g.Process, pidStr, g.Count, strings.Join(sampleStrs, ", ")))
-			} else {
-				sb.WriteString(fmt.Sprintf("• %s (PID %s): %d соед.\n", g.Process, pidStr, g.Count))
-			}
-			displayed++
-		}
-	}
+	report := connwatch.ClassifySnapshot(snap, ignore, warnings)
+	msg := connwatch.FormatTray(report)
 
 	dialog := app.Dialog.Info()
 	dialog.SetTitle("gostpx: соединения мимо прокси")
-	dialog.SetMessage(strings.TrimSpace(sb.String()))
+	dialog.SetMessage(msg)
 	dialog.Show()
-}
-
-func parseListenerAddr(addrStr string) (netip.AddrPort, bool) {
-	if addrStr == "" {
-		return netip.AddrPort{}, false
-	}
-	if strings.HasPrefix(addrStr, ":") {
-		addrStr = "127.0.0.1" + addrStr
-	}
-	if ap, err := netip.ParseAddrPort(addrStr); err == nil {
-		return ap, true
-	}
-	host, portStr, err := net.SplitHostPort(addrStr)
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
-		return netip.AddrPort{}, false
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(addr, uint16(port)), true
 }

@@ -43,7 +43,7 @@ func NewConfigWatcher(path string, initialCfg *config.Config, onReload WatcherCa
 		return nil, fmt.Errorf("create fsnotify watcher: %w", err)
 	}
 
-	initialPass, _ := config.LoadPassword(config.CredentialsPath(path))
+	initialPass, _ := config.LoadProfilePassword(config.CredentialsPath(path), initialCfg.ActiveProfileName())
 
 	cw := &ConfigWatcher{
 		configPath:  path,
@@ -158,7 +158,7 @@ func (cw *ConfigWatcher) reload() {
 	}
 
 	credPath := config.CredentialsPath(cw.configPath)
-	newPass, _ := config.LoadPassword(credPath)
+	newPass, _ := config.LoadProfilePassword(credPath, newCfg.ActiveProfileName())
 
 	cw.mu.Lock()
 	oldCfg := cw.currentCfg
