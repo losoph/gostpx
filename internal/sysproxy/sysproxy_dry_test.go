@@ -231,3 +231,29 @@ func TestDrySysproxy_SnapshotFailureOnInvalidFile(t *testing.T) {
 		t.Errorf("expected error from TakeSnapshot on directory path, got nil (snap: %+v)", snap)
 	}
 }
+
+// TestDrySysproxy_EmptyUnsetIgnoresOwnership pins why callers must gate a
+// belt-and-braces Unset: with no listen addresses there is nothing to match, so
+// whatever proxy is live gets removed, including another process's.
+func TestDrySysproxy_EmptyUnsetIgnoresOwnership(t *testing.T) {
+	tmpDir := t.TempDir()
+	dryPath := filepath.Join(tmpDir, "sysproxy.json")
+	t.Setenv("GOSTPX_SYSPROXY_DRY", dryPath)
+
+	const foreign = `{"enabled":true,"http_host":"127.0.0.1","http_port":18080,"socks_host":"127.0.0.1","socks_port":11080}`
+	if err := os.WriteFile(dryPath, []byte(foreign), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Unset(nil, "", ""); err != nil {
+		t.Fatalf("Unset(nil, \"\", \"\") error: %v", err)
+	}
+
+	cur, err := Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Enabled {
+		t.Fatalf("empty Unset preserved the live proxy: %+v", cur)
+	}
+}

@@ -1102,8 +1102,7 @@ func (s *Session) Stop(reason string) error {
 	// A tray instance may be closed while a separate CLI process owns the
 	// active session. Stop() must not clear that process's state or unset its
 	// system proxy; explicit cross-process shutdown uses StopActiveSession.
-	if !s.active && s.engine == nil && st != nil && st.ActiveSession &&
-		st.PID > 0 && st.PID != os.Getpid() && checkPIDAlive(st.PID) {
+	if !s.active && s.engine == nil && HasForeignLiveOwner(st) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -1381,7 +1380,7 @@ func fetchExternalIPFromURL(ctx context.Context, apiURL, httpProxyAddr string) (
 // preferring state.json over the configured pair (ADR-025).
 func EffectiveListenAddrs(cfg *config.Config, st *state.State) (string, string) {
 	var httpListen, socksListen string
-	if st != nil {
+	if st != nil && st.ActiveSession {
 		httpListen = st.HTTPListen
 		socksListen = st.SOCKSListen
 	}
@@ -1394,6 +1393,16 @@ func EffectiveListenAddrs(cfg *config.Config, st *state.State) (string, string) 
 		}
 	}
 	return httpListen, socksListen
+}
+
+// HasForeignLiveOwner reports whether state.json records an active session owned
+// by another live process. That process owns its system proxy and its state
+// record, so an inactive tray must not unwind either (ADR-025).
+func HasForeignLiveOwner(st *state.State) bool {
+	if st == nil || !st.ActiveSession || st.PID <= 0 || st.PID == os.Getpid() {
+		return false
+	}
+	return checkPIDAlive(st.PID)
 }
 
 // StopActiveSession cleanly requests the running session process (e.g. foreground CLI or tray)

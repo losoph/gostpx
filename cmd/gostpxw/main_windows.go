@@ -73,7 +73,12 @@ func main() {
 			}
 			sess.SetClosing()
 			_ = sess.Stop(reason)
-			_ = sysproxy.Unset(nil, "", "")
+			// Last-resort proxy reset for a session this process owned but could
+			// not unwind. An empty Unset matches every live proxy setting, so it
+			// must never run while another process owns the session (ADR-025).
+			if st, _ := state.Load(statePath); !session.HasForeignLiveOwner(st) {
+				_ = sysproxy.Unset(nil, "", "")
+			}
 		})
 	}
 	quitWithWatchdog := func(reason string) {
@@ -585,30 +590,31 @@ func main() {
 
 		st, _ := state.Load(statePath)
 		isActive := sess.IsActive()
-		isCLI := st != nil && st.ActiveSession && session.IsPIDAlive(st.PID) && st.PID != os.Getpid()
+		isCLI := session.HasForeignLiveOwner(st)
 		isReconnecting := sess.Phase() == session.PhaseReconnecting || (st != nil && st.Reconnecting)
 
-		if isReconnecting || isActive {
-			_ = sess.Stop("user disabled")
-			sess.ResetIPCache()
-			stateMu.Lock()
-			startError = ""
-			lastDisconnectReason = "user disabled"
-			wasConnected = false
-			stateMu.Unlock()
-			refreshUI(false)
-		} else if isCLI {
-			_ = session.StopActiveSession(statePath, "user disabled")
-			sess.ResetIPCache()
-			stateMu.Lock()
-			startError = ""
-			lastDisconnectReason = "user disabled"
-			wasConnected = false
-			stateMu.Unlock()
-			refreshUI(false)
-		} else if refreshUI != nil {
-			refreshUI(false)
+		// Reconnecting belongs to whoever owns the session: for an external
+		// process only StopActiveSession reaches it, because Session.Stop
+		// deliberately leaves a foreign live session alone (ADR-025).
+		external := isCLI && !isActive && sess.Phase() != session.PhaseReconnecting
+		if !isCLI && !isActive && !isReconnecting {
+			if refreshUI != nil {
+				refreshUI(false)
+			}
+			return
 		}
+		if external {
+			_ = session.StopActiveSession(statePath, "user disabled")
+		} else {
+			_ = sess.Stop("user disabled")
+		}
+		sess.ResetIPCache()
+		stateMu.Lock()
+		startError = ""
+		lastDisconnectReason = "user disabled"
+		wasConnected = false
+		stateMu.Unlock()
+		refreshUI(false)
 	}
 
 	// Menu actions
@@ -637,7 +643,7 @@ func main() {
 
 			st, _ := state.Load(statePath)
 			isActive := sess.IsActive()
-			isCLI := st != nil && st.ActiveSession && session.IsPIDAlive(st.PID) && st.PID != os.Getpid()
+			isCLI := session.HasForeignLiveOwner(st)
 			isReconnecting := sess.Phase() == session.PhaseReconnecting || (st != nil && st.Reconnecting)
 
 			if isReconnecting || isActive || isCLI {
