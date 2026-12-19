@@ -54,6 +54,7 @@ const (
 	defaultProbeRetries    = 3
 	defaultProbeRetryDelay = 2 * time.Second
 	defaultProbeTimeout    = 5 * time.Second
+	listenFallbackAttempts = 10
 )
 
 var (
@@ -211,27 +212,21 @@ func (e *Engine) Start() error {
 		e.mu.Unlock()
 	}
 
-	// Start HTTP CONNECT listener
-	httpL, err := net.Listen("tcp", e.cfg.Sysproxy.HTTPListen)
+	// Start HTTP and SOCKS5 listeners, falling back to the next port pair when
+	// the configured pair is already in use (ADR-025).
+	httpL, socksL, err := e.listenWithFallback()
 	if err != nil {
 		e.mu.Lock()
 		e.running = false
 		e.mu.Unlock()
-		return fmt.Errorf("listen http on %q: %w", e.cfg.Sysproxy.HTTPListen, err)
+		return fmt.Errorf("listen local proxies: %w", err)
 	}
 	e.httpListener = httpL
-
-	// Start SOCKS5 listener
-	socksL, err := net.Listen("tcp", e.cfg.Sysproxy.SOCKSListen)
-	if err != nil {
-		_ = httpL.Close()
-		e.mu.Lock()
-		e.running = false
-		e.httpListener = nil
-		e.mu.Unlock()
-		return fmt.Errorf("listen socks5 on %q: %w", e.cfg.Sysproxy.SOCKSListen, err)
-	}
 	e.socksListener = socksL
+	e.mu.Lock()
+	e.status.HTTPListen = boundListenAddr(httpL, e.cfg.Sysproxy.HTTPListen)
+	e.status.SOCKSListen = boundListenAddr(socksL, e.cfg.Sysproxy.SOCKSListen)
+	e.mu.Unlock()
 
 	tr := &http.Transport{
 		Proxy: nil,
@@ -295,6 +290,83 @@ func (e *Engine) Start() error {
 }
 
 // Stop shuts down listeners and background tasks.
+func boundListenAddr(listener net.Listener, configured string) string {
+	host, _, _ := net.SplitHostPort(configured)
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		return listener.Addr().String()
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func (e *Engine) listenWithFallback() (net.Listener, net.Listener, error) {
+	httpHost, httpPort, err := net.SplitHostPort(e.cfg.Sysproxy.HTTPListen)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid HTTP listen address %q: %w", e.cfg.Sysproxy.HTTPListen, err)
+	}
+	socksHost, socksPort, err := net.SplitHostPort(e.cfg.Sysproxy.SOCKSListen)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid SOCKS5 listen address %q: %w", e.cfg.Sysproxy.SOCKSListen, err)
+	}
+	httpPortNum, err := strconv.Atoi(httpPort)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid HTTP listen port %q: %w", httpPort, err)
+	}
+	socksPortNum, err := strconv.Atoi(socksPort)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid SOCKS5 listen port %q: %w", socksPort, err)
+	}
+
+	attempts := listenFallbackAttempts
+	if httpPortNum == 0 || socksPortNum == 0 {
+		attempts = 1
+	}
+	var firstErr error
+	tried := 0
+	for offset := 0; offset < attempts; offset++ {
+		hp := httpPortNum + offset
+		sp := socksPortNum + offset
+		if httpPortNum != 0 && hp > 65535 {
+			break
+		}
+		if socksPortNum != 0 && sp > 65535 {
+			break
+		}
+		tried = offset + 1
+
+		httpAddr := net.JoinHostPort(httpHost, strconv.Itoa(hp))
+		httpL, listenErr := net.Listen("tcp", httpAddr)
+		if listenErr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("bind %s: %w", httpAddr, listenErr)
+			}
+			if IsAddressInUse(listenErr) {
+				continue
+			}
+			return nil, nil, listenErr
+		}
+
+		socksAddr := net.JoinHostPort(socksHost, strconv.Itoa(sp))
+		socksL, listenErr := net.Listen("tcp", socksAddr)
+		if listenErr != nil {
+			_ = httpL.Close()
+			if firstErr == nil {
+				firstErr = fmt.Errorf("bind %s: %w", socksAddr, listenErr)
+			}
+			if IsAddressInUse(listenErr) {
+				continue
+			}
+			return nil, nil, listenErr
+		}
+		return httpL, socksL, nil
+	}
+
+	if firstErr == nil {
+		firstErr = fmt.Errorf("no bindable pair at %q / %q", e.cfg.Sysproxy.HTTPListen, e.cfg.Sysproxy.SOCKSListen)
+	}
+	return nil, nil, fmt.Errorf("no free listener pair after %d attempts: %w", tried, firstErr)
+}
+
 func (e *Engine) Stop() error {
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()

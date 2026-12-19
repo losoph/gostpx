@@ -21,6 +21,7 @@ gostpx never forces stubborn traffic: it does not block QUIC, intercept third-pa
 - **Settings UI:** native graphical window (Wails v3) with live connection testing and comment-preserving TOML editing.
 - **Reliability:** handshake health probes, auto-reconnect with backoff, local network loss detection, OS notifications on drop and recovery (macOS and Windows), autostart support.
 - **CLI & Terminal:** full CLI (`on`, `off`, `toggle`, `status`, `set`, `test`, `config`, `doctor --connections` — a one-off check of which apps currently bypass the proxy), plus `eval "$(gostpx env)"` for shell tools (`curl`, `git`, `npm`).
+- **Automatic free-port selection:** if `8080/1080` are busy, the engine tries subsequent port pairs and uses the addresses actually opened ([ADR-025](docs/DECISIONS.md#adr-025)).
 - **Security:** passwords stored separately in `credentials.toml` (`0600` permissions, [ADR-011](docs/DECISIONS.md#adr-011)); `config.toml` contains no secrets. Hot reload on config changes.
 
 ## Traffic Coverage

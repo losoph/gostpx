@@ -80,7 +80,17 @@ func runDoctorConnections(cmd *cobra.Command) error {
 		selfPIDs = append(selfPIDs, st.PID)
 	}
 
-	ignore, dnsWarnings := connwatch.BuildIgnore(cmd.Context(), cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen, cfg.Proxy.Host, selfPIDs...)
+	httpListen := cfg.Sysproxy.HTTPListen
+	socksListen := cfg.Sysproxy.SOCKSListen
+	if st != nil {
+		if st.HTTPListen != "" {
+			httpListen = st.HTTPListen
+		}
+		if st.SOCKSListen != "" {
+			socksListen = st.SOCKSListen
+		}
+	}
+	ignore, dnsWarnings := connwatch.BuildIgnore(cmd.Context(), httpListen, socksListen, cfg.Proxy.Host, selfPIDs...)
 	warnings = append(warnings, dnsWarnings...)
 
 	snap, err := connwatchTakeSnapshot(cmd.Context())

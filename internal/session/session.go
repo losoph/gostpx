@@ -223,7 +223,17 @@ func (s *Session) handleConfigReload(newCfg *config.Config, requiresRestart bool
 		s.restartPending = true
 		s.pendingCfg = newCfg
 	} else {
-		s.cfg = newCfg
+		runtimeCfg := *newCfg
+		if s.engine != nil {
+			status := s.engine.Status()
+			if status.HTTPListen != "" {
+				runtimeCfg.Sysproxy.HTTPListen = status.HTTPListen
+			}
+			if status.SOCKSListen != "" {
+				runtimeCfg.Sysproxy.SOCKSListen = status.SOCKSListen
+			}
+		}
+		s.cfg = &runtimeCfg
 		s.plainSecret = currPass
 		s.restartPending = false
 		s.pendingCfg = nil
@@ -544,6 +554,9 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 		}
 		return fmt.Errorf("запуск движка: %w", err)
 	}
+	engStatus := eng.Status()
+	httpListen := engStatus.HTTPListen
+	socksListen := engStatus.SOCKSListen
 
 	if s.closing.Load() {
 		if origSnap != nil {
@@ -578,19 +591,19 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 			return fmt.Errorf("take system proxy snapshot: %w", snapErr)
 		}
 		if isRestart && snap != nil {
-			sysproxy.SanitizeSnapshot(snap, oldHTTPListen, oldSOCKSListen, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen)
+			sysproxy.SanitizeSnapshot(snap, oldHTTPListen, oldSOCKSListen, httpListen, socksListen)
 		}
 	}
 
-	if err := sysproxy.Set(cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen); err != nil {
+	if err := sysproxy.Set(httpListen, socksListen); err != nil {
 		if origSnap != nil {
-			if cfg.Sysproxy.HTTPListen != oldHTTPListen || cfg.Sysproxy.SOCKSListen != oldSOCKSListen {
-				_ = sysproxy.Unset(origSnap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen)
+			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
+				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
 			}
 			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, eng, err.Error())
 		} else {
 			_ = eng.Stop()
-			_ = sysproxy.Unset(snap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen)
+			_ = sysproxy.Unset(snap, httpListen, socksListen)
 		}
 		return fmt.Errorf("установка системного прокси: %w", err)
 	}
@@ -598,12 +611,12 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	// If session was closed during sysproxy.Set, immediately roll back sysproxy and engine
 	if s.closing.Load() {
 		if origSnap != nil {
-			if cfg.Sysproxy.HTTPListen != oldHTTPListen || cfg.Sysproxy.SOCKSListen != oldSOCKSListen {
-				_ = sysproxy.Unset(origSnap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen)
+			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
+				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
 			}
 			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, eng, "session closing")
 		} else {
-			s.rollbackSession(snap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen, eng, "session closing")
+			s.rollbackSession(snap, httpListen, socksListen, eng, "session closing")
 		}
 		return ErrSessionClosing
 	}
@@ -613,12 +626,12 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 			reason = "user disabled"
 		}
 		if origSnap != nil {
-			if cfg.Sysproxy.HTTPListen != oldHTTPListen || cfg.Sysproxy.SOCKSListen != oldSOCKSListen {
-				_ = sysproxy.Unset(origSnap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen)
+			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
+				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
 			}
 			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, eng, reason)
 		} else {
-			s.rollbackSession(snap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen, eng, reason)
+			s.rollbackSession(snap, httpListen, socksListen, eng, reason)
 		}
 		return errors.New(reason)
 	}
@@ -627,6 +640,8 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	st.ActiveSession = true
 	st.PID = os.Getpid()
 	st.Mode = config.ModeSysproxy
+	st.HTTPListen = httpListen
+	st.SOCKSListen = socksListen
 	st.LastConnected = time.Now()
 	st.LastDisconnectReason = ""
 	st.CachedExternalIP = ""
@@ -638,12 +653,12 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	st.NextReconnect = time.Time{}
 	if err := state.Save(s.statePath, st); err != nil {
 		if origSnap != nil {
-			if cfg.Sysproxy.HTTPListen != oldHTTPListen || cfg.Sysproxy.SOCKSListen != oldSOCKSListen {
-				_ = sysproxy.Unset(origSnap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen)
+			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
+				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
 			}
 			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, eng, err.Error())
 		} else {
-			s.rollbackSession(snap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen, eng, err.Error())
+			s.rollbackSession(snap, httpListen, socksListen, eng, err.Error())
 		}
 		return fmt.Errorf("сохранение состояния сессии: %w", err)
 	}
@@ -651,12 +666,12 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	// Final check before committing: if stop was requested right before commit, roll back
 	if s.closing.Load() {
 		if origSnap != nil {
-			if cfg.Sysproxy.HTTPListen != oldHTTPListen || cfg.Sysproxy.SOCKSListen != oldSOCKSListen {
-				_ = sysproxy.Unset(origSnap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen)
+			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
+				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
 			}
 			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, eng, "session closing")
 		} else {
-			s.rollbackSession(snap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen, eng, "session closing")
+			s.rollbackSession(snap, httpListen, socksListen, eng, "session closing")
 		}
 		return ErrSessionClosing
 	}
@@ -666,17 +681,20 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 			reason = "user disabled"
 		}
 		if origSnap != nil {
-			if cfg.Sysproxy.HTTPListen != oldHTTPListen || cfg.Sysproxy.SOCKSListen != oldSOCKSListen {
-				_ = sysproxy.Unset(origSnap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen)
+			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
+				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
 			}
 			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, eng, reason)
 		} else {
-			s.rollbackSession(snap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen, eng, reason)
+			s.rollbackSession(snap, httpListen, socksListen, eng, reason)
 		}
 		return errors.New(reason)
 	}
 
-	s.cfg = cfg
+	runtimeCfg := *cfg
+	runtimeCfg.Sysproxy.HTTPListen = httpListen
+	runtimeCfg.Sysproxy.SOCKSListen = socksListen
+	s.cfg = &runtimeCfg
 	s.plainSecret = plainSecret
 	s.engine = eng
 	s.active = true
@@ -1081,12 +1099,30 @@ func (s *Session) Stop(reason string) error {
 	if st != nil {
 		snap = st.SysproxySnapshot
 	}
+	// A tray instance may be closed while a separate CLI process owns the
+	// active session. Stop() must not clear that process's state or unset its
+	// system proxy; explicit cross-process shutdown uses StopActiveSession.
+	if !s.active && s.engine == nil && st != nil && st.ActiveSession &&
+		st.PID > 0 && st.PID != os.Getpid() && checkPIDAlive(st.PID) {
+		s.mu.Unlock()
+		return nil
+	}
 	if s.cfg != nil {
 		httpListen = s.cfg.Sysproxy.HTTPListen
 		socksListen = s.cfg.Sysproxy.SOCKSListen
-	} else if cfg, _, err := config.Load(s.configPath); err == nil && cfg != nil {
-		httpListen = cfg.Sysproxy.HTTPListen
-		socksListen = cfg.Sysproxy.SOCKSListen
+	} else {
+		if st != nil {
+			httpListen = st.HTTPListen
+			socksListen = st.SOCKSListen
+		}
+		if cfg, _, err := config.Load(s.configPath); err == nil && cfg != nil {
+			if httpListen == "" {
+				httpListen = cfg.Sysproxy.HTTPListen
+			}
+			if socksListen == "" {
+				socksListen = cfg.Sysproxy.SOCKSListen
+			}
+		}
 	}
 
 	var firstErr error
@@ -1365,10 +1401,18 @@ func StopActiveSession(statePath string, reason string) error {
 		snap = st.SysproxySnapshot
 	}
 	var httpListen, socksListen string
+	if st != nil {
+		httpListen = st.HTTPListen
+		socksListen = st.SOCKSListen
+	}
 	configPath, _ := config.DefaultConfigPath()
 	if cfg, _, err := config.Load(configPath); err == nil && cfg != nil {
-		httpListen = cfg.Sysproxy.HTTPListen
-		socksListen = cfg.Sysproxy.SOCKSListen
+		if httpListen == "" {
+			httpListen = cfg.Sysproxy.HTTPListen
+		}
+		if socksListen == "" {
+			socksListen = cfg.Sysproxy.SOCKSListen
+		}
 	}
 
 	if unsetErr := sysproxy.Unset(snap, httpListen, socksListen); unsetErr != nil {
@@ -1416,7 +1460,20 @@ func RecoverDanglingProxy(configPath, statePath string) (RecoveryStatus, error) 
 		cfg = config.DefaultConfig()
 	}
 
-	listenHost, listenPort, err := parseHostPort(cfg.Sysproxy.HTTPListen)
+	httpListen := ""
+	socksListen := ""
+	if st != nil {
+		httpListen = st.HTTPListen
+		socksListen = st.SOCKSListen
+	}
+	if httpListen == "" {
+		httpListen = cfg.Sysproxy.HTTPListen
+	}
+	if socksListen == "" {
+		socksListen = cfg.Sysproxy.SOCKSListen
+	}
+
+	listenHost, listenPort, err := parseHostPort(httpListen)
 	if err != nil {
 		return RecoveryStatus{}, err
 	}
@@ -1449,7 +1506,7 @@ func RecoverDanglingProxy(configPath, statePath string) (RecoveryStatus, error) 
 		if st != nil {
 			snap = st.SysproxySnapshot
 		}
-		if err := sysproxy.Unset(snap, cfg.Sysproxy.HTTPListen, cfg.Sysproxy.SOCKSListen); err != nil {
+		if err := sysproxy.Unset(snap, httpListen, socksListen); err != nil {
 			return RecoveryStatus{Service: cur.Service, Addr: targetAddr}, err
 		}
 		if st == nil {

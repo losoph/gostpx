@@ -59,11 +59,23 @@ func runEnv(cmd *cobra.Command, args []string) error {
 	// Active session check conforming to gostpx status
 	statePath, err := state.DefaultStatePath()
 	active := false
+	var activeState *state.State
 	if err == nil {
 		if st, _ := state.Load(statePath); st != nil {
+			activeState = st
 			isAlive := st.PID > 0 && session.IsPIDAlive(st.PID)
 			active = st.ActiveSession && isAlive
 		}
+	}
+	if active && activeState != nil {
+		runtimeCfg := *cfg
+		if activeState.HTTPListen != "" {
+			runtimeCfg.Sysproxy.HTTPListen = activeState.HTTPListen
+		}
+		if activeState.SOCKSListen != "" {
+			runtimeCfg.Sysproxy.SOCKSListen = activeState.SOCKSListen
+		}
+		cfg = &runtimeCfg
 	}
 
 	if !active && !envUnset {

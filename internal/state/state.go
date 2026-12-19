@@ -16,6 +16,8 @@ type State struct {
 	Mode                 string             `json:"mode"`
 	ActiveSession        bool               `json:"active_session"`
 	PID                  int                `json:"pid,omitempty"`
+	HTTPListen           string             `json:"http_listen,omitempty"`
+	SOCKSListen          string             `json:"socks_listen,omitempty"`
 	CachedExternalIP     string             `json:"cached_external_ip,omitempty"`
 	CachedCountry        string             `json:"cached_country,omitempty"`
 	LastConnected        time.Time          `json:"last_connected,omitzero"`

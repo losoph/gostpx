@@ -371,8 +371,14 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	// Check if PID is still alive; if crashed, recover state
 	if st.ActiveSession && !isAlive {
 		var httpListen, socksListen string
-		if cfg != nil {
+		if st.HTTPListen != "" {
+			httpListen = st.HTTPListen
+		} else if cfg != nil {
 			httpListen = cfg.Sysproxy.HTTPListen
+		}
+		if st.SOCKSListen != "" {
+			socksListen = st.SOCKSListen
+		} else if cfg != nil {
 			socksListen = cfg.Sysproxy.SOCKSListen
 		}
 		if unsetErr := sysproxy.Unset(st.SysproxySnapshot, httpListen, socksListen); unsetErr != nil {
@@ -409,7 +415,11 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	var externalIP string
 	var externalCountry string
 	if checkIP && active {
-		externalIP, externalCountry = fetchExternalIP(cfg.Sysproxy.HTTPListen)
+		httpListen := st.HTTPListen
+		if httpListen == "" {
+			httpListen = cfg.Sysproxy.HTTPListen
+		}
+		externalIP, externalCountry = fetchExternalIP(httpListen)
 	}
 
 	if jsonOutput {

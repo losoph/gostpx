@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/losoph/gostpx/internal/config"
+	"github.com/losoph/gostpx/internal/engine"
 	"github.com/losoph/gostpx/internal/state"
 	"github.com/losoph/gostpx/internal/sysproxy"
 	"github.com/losoph/gostpx/internal/testupstream"
@@ -76,18 +77,24 @@ func TestSession_Restart_EngineStartFailureRollback(t *testing.T) {
 	// Drain initial events
 	time.Sleep(20 * time.Millisecond)
 
-	// Set hook to occupy httpPort right after old engine stops during Restart
-	var blocker net.Listener
+	// Set hook to occupy the full fallback pool right after the old engine stops.
+	var blockers []net.Listener
 	resetHook := SetRestartHookForTest(func() {
-		var err error
-		blocker, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", httpPort))
-		if err != nil {
-			t.Errorf("failed to occupy http port in test hook: %v", err)
+		for offset := 0; offset < 10; offset++ {
+			l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", httpPort+offset))
+			if err != nil {
+				if engine.IsAddressInUse(err) {
+					continue
+				}
+				t.Errorf("failed to occupy fallback port %d in test hook: %v", httpPort+offset, err)
+				continue
+			}
+			blockers = append(blockers, l)
 		}
 	})
 	defer resetHook()
 	defer func() {
-		if blocker != nil {
+		for _, blocker := range blockers {
 			_ = blocker.Close()
 		}
 	}()
@@ -100,8 +107,8 @@ func TestSession_Restart_EngineStartFailureRollback(t *testing.T) {
 	if restartErr == nil {
 		t.Fatal("expected Restart to fail due to occupied http port, got nil")
 	}
-	if !strings.Contains(restartErr.Error(), "запуск движка") && !strings.Contains(restartErr.Error(), "listen http") {
-		t.Errorf("expected error containing 'запуск движка' / 'listen http', got: %v", restartErr)
+	if !strings.Contains(restartErr.Error(), "запуск движка") && !strings.Contains(restartErr.Error(), "listen local proxies") {
+		t.Errorf("expected error containing 'запуск движка' / 'listen local proxies', got: %v", restartErr)
 	}
 
 	// 1. Session must be inactive

@@ -36,6 +36,33 @@ func setupEnvTestConfig(t *testing.T, httpListen, socksListen string) string {
 	return tmpDir
 }
 
+func TestEnv_PosixUsesActiveStatePorts(t *testing.T) {
+	defer resetEnvFlags()
+	resetEnvFlags()
+
+	tmpDir := setupEnvTestConfig(t, "127.0.0.1:9090", "127.0.0.1:2080")
+	st := state.DefaultState()
+	st.ActiveSession = true
+	st.PID = os.Getpid()
+	st.HTTPListen = "127.0.0.1:9091"
+	st.SOCKSListen = "127.0.0.1:2081"
+	if err := state.Save(filepath.Join(tmpDir, "state.json"), st); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout := new(bytes.Buffer)
+	stderr := new(bytes.Buffer)
+	RootCmd.SetOut(stdout)
+	RootCmd.SetErr(stderr)
+	RootCmd.SetArgs([]string{"env", "--shell", "posix"})
+	if err := RootCmd.Execute(); err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "http://127.0.0.1:9091") || !strings.Contains(stdout.String(), "socks5h://127.0.0.1:2081") {
+		t.Fatalf("expected active state ports in output, got:\n%s", stdout.String())
+	}
+}
+
 // 1. posix-вывод с портами из конфига
 func TestEnv_PosixConfigPorts(t *testing.T) {
 	defer resetEnvFlags()
