@@ -181,6 +181,7 @@ func TestOffCommand_ProcessNotTerminated(t *testing.T) {
 	st := &state.State{
 		ActiveSession: true,
 		PID:           77777,
+		PIDIdentity:   "id-77777",
 		Mode:          config.ModeSysproxy,
 	}
 	if err := state.Save(statePath, st); err != nil {
@@ -192,6 +193,13 @@ func TestOffCommand_ProcessNotTerminated(t *testing.T) {
 		func(pid int) error { return nil },
 	)
 	defer reset()
+	resetIdentity := session.SetProcessIdentityForTest(func(pid int) (string, error) {
+		if pid == 77777 {
+			return "id-77777", nil
+		}
+		return "", errors.New("unexpected pid")
+	})
+	defer resetIdentity()
 
 	buf := new(bytes.Buffer)
 	RootCmd.SetOut(buf)
@@ -215,9 +223,11 @@ func TestOffCommand_ProcessNotTerminated(t *testing.T) {
 	}
 }
 
-func TestStatusCommand_PreservesSnapshotOnUnsetFailure(t *testing.T) {
+// TestStatusCommand_ReadOnlyOnDeadSession: status repairs state.json only and
+// never touches the system proxy (ADR-027), even when sysproxy.Current fails.
+func TestStatusCommand_ReadOnlyOnDeadSession(t *testing.T) {
 	tmpDir := setupTestConfigDir(t)
-	// Point dry path to a directory so sysproxy.Unset fails
+	// Point dry path to a directory so sysproxy.Current fails
 	t.Setenv("GOSTPX_SYSPROXY_DRY", tmpDir)
 
 	statePath := filepath.Join(tmpDir, "state.json")
@@ -243,42 +253,34 @@ func TestStatusCommand_PreservesSnapshotOnUnsetFailure(t *testing.T) {
 	RootCmd.SetErr(buf)
 	RootCmd.SetArgs([]string{"status"})
 
-	err := RootCmd.Execute()
-	if err == nil {
-		t.Fatalf("expected error from 'gostpx status' when Unset fails, got nil")
+	if err := RootCmd.Execute(); err != nil {
+		t.Fatalf("status must not fail because of sysproxy read errors: %v", err)
 	}
 
-	var cliErr *CLIError
-	if !errors.As(err, &cliErr) {
-		t.Fatalf("expected CLIError, got: %T (%v)", err, err)
-	}
-	if cliErr.Code != ExitGeneralError {
-		t.Errorf("expected exit code %d (ExitGeneralError), got %d", ExitGeneralError, cliErr.Code)
-	}
-
-	// Verify state in state.json is NOT cleared
 	savedSt, err := state.Load(statePath)
 	if err != nil {
 		t.Fatalf("failed to load state: %v", err)
 	}
-	if !savedSt.ActiveSession {
-		t.Errorf("expected ActiveSession to remain true when Unset fails")
-	}
-	if savedSt.PID != 999999 {
-		t.Errorf("expected PID to remain 999999, got: %d", savedSt.PID)
+	if savedSt.ActiveSession || savedSt.PID != 0 {
+		t.Errorf("expected dead session cleared, got active=%v pid=%d", savedSt.ActiveSession, savedSt.PID)
 	}
 	if savedSt.SysproxySnapshot == nil {
-		t.Errorf("expected SysproxySnapshot to be preserved when Unset fails")
+		t.Errorf("expected SysproxySnapshot to be preserved for explicit recovery")
 	}
-	if !strings.Contains(savedSt.LastDisconnectReason, "ошибка снятия прокси") {
-		t.Errorf("expected LastDisconnectReason to mention unset error, got: %s", savedSt.LastDisconnectReason)
+	if savedSt.LastDisconnectReason != "процесс завершился аварийно" {
+		t.Errorf("unexpected LastDisconnectReason: %s", savedSt.LastDisconnectReason)
 	}
 }
 
-func TestStatusCommand_RecoversCrashedProcessOnUnsetSuccess(t *testing.T) {
+// TestStatusCommand_RecoversCrashedProcessStateNoProxyChange: repairing a dead
+// session must leave an enabled system proxy alone; removing it is explicit.
+func TestStatusCommand_RecoversCrashedProcessStateNoProxyChange(t *testing.T) {
 	tmpDir := setupTestConfigDir(t)
 	dryFile := filepath.Join(tmpDir, "dry.json")
 	t.Setenv("GOSTPX_SYSPROXY_DRY", dryFile)
+	if err := os.WriteFile(dryFile, []byte(`{"enabled":true,"http_host":"127.0.0.1","http_port":18080,"service":"Wi-Fi"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	statePath := filepath.Join(tmpDir, "state.json")
 	snap := &sysproxy.Snapshot{
@@ -290,6 +292,7 @@ func TestStatusCommand_RecoversCrashedProcessOnUnsetSuccess(t *testing.T) {
 		ActiveSession:    true,
 		PID:              999999, // Dead PID
 		Mode:             config.ModeSysproxy,
+		HTTPListen:       "127.0.0.1:18080",
 		SysproxySnapshot: snap,
 	}
 	if err := state.Save(statePath, st); err != nil {
@@ -301,12 +304,10 @@ func TestStatusCommand_RecoversCrashedProcessOnUnsetSuccess(t *testing.T) {
 	RootCmd.SetErr(buf)
 	RootCmd.SetArgs([]string{"status"})
 
-	err := RootCmd.Execute()
-	if err != nil {
+	if err := RootCmd.Execute(); err != nil {
 		t.Fatalf("unexpected error running 'status': %v", err)
 	}
 
-	// Verify state in state.json IS updated and cleared
 	savedSt, err := state.Load(statePath)
 	if err != nil {
 		t.Fatalf("failed to load state: %v", err)
@@ -317,10 +318,20 @@ func TestStatusCommand_RecoversCrashedProcessOnUnsetSuccess(t *testing.T) {
 	if savedSt.PID != 0 {
 		t.Errorf("expected PID to be 0 after recovery, got: %d", savedSt.PID)
 	}
-	if savedSt.SysproxySnapshot != nil {
-		t.Errorf("expected SysproxySnapshot to be nil after recovery")
+	if savedSt.HTTPListen != "127.0.0.1:18080" {
+		t.Errorf("expected bound listener preserved for explicit recovery, got %q", savedSt.HTTPListen)
 	}
-	if savedSt.LastDisconnectReason != "процесс завершился аварийно, прокси сброшен" {
+	if savedSt.SysproxySnapshot == nil {
+		t.Errorf("expected SysproxySnapshot preserved when status does not touch sysproxy")
+	}
+	if savedSt.LastDisconnectReason != "процесс завершился аварийно" {
 		t.Errorf("unexpected LastDisconnectReason: %s", savedSt.LastDisconnectReason)
+	}
+	dryData, err := os.ReadFile(dryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dryData), `"enabled":true`) {
+		t.Errorf("status modified the system proxy: %s", string(dryData))
 	}
 }

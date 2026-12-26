@@ -3,6 +3,8 @@ package engine
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -60,6 +62,13 @@ var (
 	// ErrInvalidProtocol indicates the upstream does not speak the expected proxy protocol.
 	ErrInvalidProtocol = errors.New("неверный протокол прокси")
 
+	// ErrTLSHandshake indicates a TLS handshake with an https upstream failed for
+	// a reason other than the certificate check (e.g. alert or version mismatch).
+	ErrTLSHandshake = errors.New("ошибка TLS-рукопожатия с прокси")
+
+	// ErrProxyCertificate indicates the https upstream certificate failed verification.
+	ErrProxyCertificate = errors.New("TLS-сертификат прокси не прошёл проверку")
+
 	// ErrProtocolMismatch indicates the upstream proxy responded with a recognized protocol
 	// different from the configured one (e.g. HTTP instead of SOCKS5). It matches ErrInvalidProtocol as well.
 	ErrProtocolMismatch error = &protocolMismatchErr{msg: "выбран неверный протокол прокси"}
@@ -74,7 +83,7 @@ type TargetDialer interface {
 	Close() error
 }
 
-// DirectDialer connects to an upstream SOCKS5, HTTP, or SSH proxy and tunnels to target host:port.
+// DirectDialer connects to an upstream SOCKS5, HTTP, HTTPS, or SSH proxy and tunnels to target host:port.
 // Resolves hostnames on the remote proxy server (no local DNS leak in sysproxy mode).
 type DirectDialer struct {
 	proxyType      string
@@ -84,18 +93,20 @@ type DirectDialer struct {
 	password       string
 	timeout        time.Duration
 	knownHostsFile string // optional override for tests; defaults to ~/.ssh/known_hosts
+	// RootCAs overrides the system trust store for https upstreams (nil = system roots).
+	RootCAs *x509.CertPool
 
 	mu        sync.Mutex
 	sshClient *ssh.Client
 }
 
-// NewDirectDialer creates a new TargetDialer for SOCKS5, HTTP, or SSH upstream.
+// NewDirectDialer creates a new TargetDialer for SOCKS5, HTTP, HTTPS, or SSH upstream.
 func NewDirectDialer(cfg config.ProxyConfig, plainSecret string) (*DirectDialer, error) {
 	if cfg.Host == "" || cfg.Port <= 0 {
 		return nil, errors.New("upstream proxy host and port required")
 	}
 	switch cfg.Type {
-	case config.ProxyTypeSOCKS5, config.ProxyTypeHTTP, config.ProxyTypeSSH:
+	case config.ProxyTypeSOCKS5, config.ProxyTypeHTTP, config.ProxyTypeHTTPS, config.ProxyTypeSSH:
 		// ok
 	default:
 		return nil, fmt.Errorf("unsupported direct dialer proxy type %q", cfg.Type)
@@ -154,12 +165,79 @@ func (d *DirectDialer) DialTarget(ctx context.Context, host string, port int) (n
 		_ = conn.SetDeadline(time.Time{})
 		return bufferedConn, nil
 
+	case "https":
+		dialer := net.Dialer{
+			Timeout: d.timeout,
+		}
+		rawConn, err := dialer.DialContext(ctx, "tcp", d.proxyAddr)
+		if err != nil {
+			return nil, fmt.Errorf("%w (%s): %v", ErrUpstreamUnreachable, d.proxyAddr, err)
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = rawConn.SetDeadline(deadline)
+		} else if d.timeout > 0 {
+			_ = rawConn.SetDeadline(time.Now().Add(d.timeout))
+		}
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName: d.proxyHost,
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    d.RootCAs,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return nil, d.classifyTLSHandshakeError(err)
+		}
+		bufferedConn, err := d.handshakeHTTP(tlsConn, host, port)
+		if err != nil {
+			_ = tlsConn.Close()
+			return nil, err
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+		return bufferedConn, nil
+
 	case "ssh":
 		return d.dialSSH(ctx, host, port)
 
 	default:
 		return nil, fmt.Errorf("unsupported direct dialer proxy type %q", d.proxyType)
 	}
+}
+
+func (d *DirectDialer) classifyTLSHandshakeError(err error) error {
+	sanitized := SanitizeError(err, d.password)
+	if isCertificateVerificationError(err) {
+		return fmt.Errorf("%w: %v", ErrProxyCertificate, sanitized)
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		(errors.As(err, &netErr) && netErr.Timeout()) {
+		return fmt.Errorf("%w (%s): TLS handshake timeout: %v", ErrUpstreamUnreachable, d.proxyAddr, sanitized)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "first record does not look like a TLS handshake") ||
+		strings.Contains(msg, "record overflow") ||
+		strings.Contains(msg, "oversized record") {
+		return fmt.Errorf("%w: %s ответил незашифрованным HTTP на TLS-приветствие — вероятно, это HTTP-прокси; выберите тип «http»: %w",
+			ErrInvalidProtocol, d.proxyAddr, sanitized)
+	}
+	return fmt.Errorf("%w (%s): %v", ErrTLSHandshake, d.proxyAddr, sanitized)
+}
+
+func isCertificateVerificationError(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return true
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuth) {
+		return true
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return true
+	}
+	var invalidErr x509.CertificateInvalidError
+	return errors.As(err, &invalidErr)
 }
 
 func (d *DirectDialer) dialSSH(ctx context.Context, host string, port int) (net.Conn, error) {

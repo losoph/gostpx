@@ -169,6 +169,66 @@ Chrome/Edge да, WinHTTP и часть .NET нет, SOCKS5 системно н�
 
 ---
 
+## Патч v0.3.3 — надёжный `off`/`status`/снимок, быстрый триггер сети, тип `https`
+
+- [x] `StopActiveSession`: ожидание выхода до 10 с (шаг 100 мс), при таймауте
+      ни прокси, ни `state.json` не трогаются; после выхода state перечитывается
+      и новый живой владелец (`pid` + `session_id`) не задевается; пустые
+      адреса в `sysproxy.Unset` не передаются (ADR-027)
+- [x] Зомби-PID не живой: на darwin `IsPIDAlive` проверяет `kern.proc.pid`
+      (`P_stat != SZOMB`) — тест на реальном зомби-потомке
+- [x] `Session.Stop`, `rollbackSession` и ветка обрыва очищают `http_listen`,
+      `socks_listen` и `session_id` в `state.json`
+- [x] Снимок системного прокси санитизируется при каждом захвате (не только
+      при `Restart`): старые, текущие и конфиг-адреса слушателей исключаются
+- [x] `gostpx status` — только чтение: при мёртвом PID чинит `state.json` и
+      снимок не трогает; читает `sysproxy.Current()`; `sysproxy_unmanaged`,
+      `sysproxy_enabled`/`sysproxy_addr`, `sysproxy_disabled` (ADR-027)
+- [x] `internal/netwatch`: wake-детектор (обе ОС) и route-сокет `AF_ROUTE`
+      на macOS с debounce; `session` прерывает backoff и сразу вызывает
+      `VerifyUpstream` (не чаще 500 мс) (ADR-027)
+- [x] Тип апстрима `https` (ADR-028): config/url/dialer/health/settings UI;
+      строгий TLS, ошибки сертификата/рукопожатия/протокола разведены
+- [x] Ворота: `build`/`vet` darwin+windows, `gofmt`, windows-компиляция тестов,
+      `go test -race -tags gostpxtest ./internal/...` — зелено (12 пакетов)
+- [x] Сборка+`strings` (хуки отсутствуют) и смоук `-tags gostpxtest`: 5/5 итераций
+      и окно настроек — PASSED
+- [x] Рецензии: opencode — бюджет спринта исчерпан (0/5 000 000, exit 3);
+      замена — CodeRabbit CLI (5 verified + 5 unverified) и совет `agy-claude`
+      (Claude Opus 5.5, 17 раундов adversarial-review; найдено и исправлено:
+      `state.Lock` на всех RMW-путях state.json, `pid_identity` + трёхзначная
+      живость владельца, `sameStopRecord`, fail-closed при reuse PID, `sysproxy_mismatch`,
+      гонка debouncer, указатель `sysproxy_enabled`, снимок/адреса при ошибке Unset,
+      санитизация без cfg-адресов и др.), финальный независимый вердикт
+      Claude Sonnet 5.5 — `NO BLOCKERS`, `тег можно`
+- [ ] Коммит и push main, тег `v0.3.3` в обоих репозиториях, ассеты/checksums
+- [x] Серверная часть: сверка `gostpx-arm` и прогон `gostpx test` по `https://`
+      на живом плече (`✓ Прокси доступен: ru-cdn.orangerd.ru:2083 (1139 ms)`;
+      неверный пароль → 407; юнит `active`, `arm.yaml`/юнит = `ops/gost/`)
+
+---
+
+## Плечо `gostpx-arm`: тип `https` в движке — закрыто в v0.3.3
+
+> Записано 2026-12-25 по итогам [ADR-026](DECISIONS.md#adr-026). Серверная половина плеча поднята
+> 25.12.2026 и работает (`aiqu/docs/kb/nodes/nslop.md` §«Плечо `gostpx-arm`»), но сам клиент ходить
+> через неё не умеет: `https` отсутствует в наборе допустимых типов апстрима. Это не поломка плеча,
+> а отсутствие половины клиентской функциональности; пока не сделано, плечо обслуживает роутер и
+> любые клиенты с нативным HTTPS-прокси, а не `gostpx`-сессию.
+
+- [x] `internal/engine/url.go` (`ParseProxyURL`): `https` добавлен (`https://`, порт по умолчанию
+      443); `BuildProxyURL` подставляет порт по типу
+- [x] `internal/config/config.go`: `ProxyTypeHTTPS`, валидация `allowed: socks5, http, https, ssh`
+- [x] `internal/engine/dialer.go`: TLS-handshake (`ServerName = host`, `MinVersion = TLS1.2`,
+      системные корни, без `InsecureSkipVerify`) перед `CONNECT`; ошибки сертификата —
+      `ErrProxyCertificate`, прочее рукопожатие — `ErrTLSHandshake` (ADR-028)
+- [x] `gostpx test` и `doctor`: `407` даёт `ErrAuthFailed` + `ErrCredentialsRejected`, отличимо от
+      недоступности; plaintext-HTTP на TLS-приветствие — `ErrInvalidProtocol` с подсказкой выбрать `http`
+- [x] секреты: пароль плеча живёт в `credentials.toml` (ADR-011), в `config.toml` и в логах — только
+      маска (`MaskURL`); значения узлового файла кредитов не попадают в этот репозиторий вообще
+
+---
+
 ## Phase 3 — Демон и TUN на macOS (~2–3 нед) — ОТЛОЖЕНА
 
 > **Отложена [ADR-017](DECISIONS.md#adr-017) (2026-09-28).** Охват расширяется
@@ -215,7 +275,11 @@ Chrome/Edge да, WinHTTP и часть .NET нет, SOCKS5 системно н�
 
 - [ ] `internal/netwatch`: `SCDynamicStore` на macOS, `NotifyRouteChange2`
       на Windows; переустановка маршрутов при смене сети и выходе из сна
+      — **частично v0.3.3**: wake-детектор (обе ОС) и route-сокет `AF_ROUTE`
+      на macOS ускоряют перепроверку апстрима (ADR-027); `NotifyRouteChange2`
+      на Windows отложен, переустановка маршрутов не делается
 - [ ] Переприменение `sysproxy` к новому активному сетевому сервису
+      (сознательно отложено в ADR-027)
 - [ ] `gostpx doctor` — проверка окружения и сбор диагностики
 - [ ] Внятные ошибки в UI вместо тишины
 - [ ] Сверка фактического охвата с [LIMITATIONS.md](LIMITATIONS.md) —

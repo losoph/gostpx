@@ -87,6 +87,9 @@ func formatProtocolMismatchMessage(addr string, detected, chosen string) string 
 	case config.ProxyTypeHTTP:
 		detectedDesc = "HTTP-прокси"
 		detectedType = "HTTP"
+	case config.ProxyTypeHTTPS:
+		detectedDesc = "HTTPS-прокси"
+		detectedType = "HTTPS"
 	case config.ProxyTypeSOCKS5:
 		detectedDesc = "SOCKS5-прокси"
 		detectedType = "SOCKS5"
@@ -102,6 +105,8 @@ func formatProtocolMismatchMessage(addr string, detected, chosen string) string 
 	switch strings.ToLower(chosen) {
 	case config.ProxyTypeHTTP:
 		chosenName = "HTTP"
+	case config.ProxyTypeHTTPS:
+		chosenName = "HTTPS"
 	case config.ProxyTypeSOCKS5:
 		chosenName = "SOCKS5"
 	case config.ProxyTypeSSH:
@@ -191,6 +196,31 @@ func probeProtocolMismatch(ctx context.Context, cfg config.ProxyConfig) error {
 		// user/password, or "no acceptable" — anything else is not SOCKS5.
 		if nr == 2 && buf[0] == 0x05 && (buf[1] <= 0x02 || buf[1] == 0xFF) {
 			return &protocolMismatchErr{msg: formatProtocolMismatchMessage(addr, config.ProxyTypeSOCKS5, cfg.Type)}
+		}
+
+	case config.ProxyTypeHTTPS:
+		// Chosen https, but the server did not speak TLS. A plaintext HTTP proxy
+		// answers the plaintext CONNECT probe with an HTTP/1.x status line.
+		req := "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n"
+		if _, err := conn.Write([]byte(req)); err != nil {
+			return nil
+		}
+		buf := make([]byte, 16)
+		var total int
+		for total < len(buf) {
+			nr, err := conn.Read(buf[total:])
+			if nr > 0 {
+				total += nr
+				if total >= 7 && strings.HasPrefix(string(buf[:total]), "HTTP/1.") {
+					return &protocolMismatchErr{msg: formatProtocolMismatchMessage(addr, config.ProxyTypeHTTP, cfg.Type)}
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		if total >= 7 && strings.HasPrefix(string(buf[:total]), "HTTP/1.") {
+			return &protocolMismatchErr{msg: formatProtocolMismatchMessage(addr, config.ProxyTypeHTTP, cfg.Type)}
 		}
 
 	case config.ProxyTypeSSH:

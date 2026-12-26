@@ -28,6 +28,7 @@ const (
 const (
 	ProxyTypeSOCKS5 = "socks5"
 	ProxyTypeHTTP   = "http"
+	ProxyTypeHTTPS  = "https"
 	ProxyTypeSSH    = "ssh"
 )
 
@@ -337,7 +338,7 @@ func Validate(cfg *Config, source ...[]byte) []Issue {
 
 		for name, p := range cfg.Profiles {
 			switch p.Type {
-			case ProxyTypeSOCKS5, ProxyTypeHTTP, ProxyTypeSSH:
+			case ProxyTypeSOCKS5, ProxyTypeHTTP, ProxyTypeHTTPS, ProxyTypeSSH:
 				// ok
 			default:
 				field := fmt.Sprintf("profiles.%s.type", name)
@@ -346,7 +347,7 @@ func Validate(cfg *Config, source ...[]byte) []Issue {
 				}
 				addIssue(Issue{
 					Field:   field,
-					Message: fmt.Sprintf("unsupported proxy type %q (allowed: socks5, http, ssh)", p.Type),
+					Message: fmt.Sprintf("unsupported proxy type %q (allowed: socks5, http, https, ssh)", p.Type),
 				})
 			}
 
@@ -373,12 +374,12 @@ func Validate(cfg *Config, source ...[]byte) []Issue {
 	} else {
 		// Legacy proxy validation
 		switch cfg.Proxy.Type {
-		case ProxyTypeSOCKS5, ProxyTypeHTTP, ProxyTypeSSH:
+		case ProxyTypeSOCKS5, ProxyTypeHTTP, ProxyTypeHTTPS, ProxyTypeSSH:
 			// ok
 		default:
 			addIssue(Issue{
 				Field:   "proxy.type",
-				Message: fmt.Sprintf("unsupported proxy type %q (allowed: socks5, http, ssh)", cfg.Proxy.Type),
+				Message: fmt.Sprintf("unsupported proxy type %q (allowed: socks5, http, https, ssh)", cfg.Proxy.Type),
 			})
 		}
 

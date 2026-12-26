@@ -68,6 +68,21 @@ func checkPIDAlive(pid int) bool {
 	return isPIDAliveFn(pid)
 }
 
+var processIdentityFn = processIdentity
+
+// SetProcessIdentityForTest allows tests to stub the process start-time identity.
+func SetProcessIdentityForTest(fn func(int) (string, error)) func() {
+	prev := processIdentityFn
+	if fn != nil {
+		processIdentityFn = fn
+	}
+	return func() { processIdentityFn = prev }
+}
+
+func currentProcessIdentity(pid int) (string, error) {
+	return processIdentityFn(pid)
+}
+
 func terminatePID(pid int) error {
 	return terminateProcessFn(pid)
 }

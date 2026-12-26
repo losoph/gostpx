@@ -19,7 +19,10 @@ func IsPIDAlive(pid int) bool {
 	if err != nil {
 		return false
 	}
-	return process.Signal(syscall.Signal(0)) == nil
+	if process.Signal(syscall.Signal(0)) != nil {
+		return false
+	}
+	return !isZombieProcess(pid)
 }
 
 // TerminateProcess asks the process to shut down cleanly via SIGTERM.

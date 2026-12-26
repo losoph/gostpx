@@ -14,6 +14,10 @@ func checkPIDAlive(pid int) bool {
 	return IsPIDAlive(pid)
 }
 
+func currentProcessIdentity(pid int) (string, error) {
+	return processIdentity(pid)
+}
+
 func terminatePID(pid int) error {
 	return TerminateProcess(pid)
 }

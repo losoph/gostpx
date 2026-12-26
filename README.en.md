@@ -64,7 +64,9 @@ go test -race -tags gostpxtest ./internal/...   # tests
 **v0.3.1 — Windows GUI notification fix:** the v0.3.0 baseline includes Go 1.27.5, stable Wails v3.1.0, the updated SSH module, vulnerability scanning, and release artifact attestation ([ADR-024](docs/DECISIONS.md#adr-024)). Phase 2 remains complete; next is Phase 5 (network changes, coverage verification). Linux is not supported. System-wide `tun` mode is postponed ([ADR-017](docs/DECISIONS.md#adr-017)).
 Deliberately omitted: kill-switch, bypass lists, IPv6 routing ([ADR-008](docs/DECISIONS.md#adr-008)), multiple profiles ([ADR-012](docs/DECISIONS.md#adr-012)), Shadowsocks/WireGuard ([ADR-010](docs/DECISIONS.md#adr-010)).
 
-Documentation (Russian): [LIMITATIONS.md](docs/LIMITATIONS.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [DECISIONS.md](docs/DECISIONS.md) · [CONFIG.md](docs/CONFIG.md) · [CLI.md](docs/CLI.md) · [ROADMAP.md](docs/ROADMAP.md) · [COVERAGE-TESTS.md](docs/COVERAGE-TESTS.md) · [PLATFORM-NOTES.md](docs/PLATFORM-NOTES.md).
+Documentation (Russian): [LIMITATIONS.md](docs/LIMITATIONS.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [DECISIONS.md](docs/DECISIONS.md) · [CONFIG.md](docs/CONFIG.md) · [CLI.md](docs/CLI.md) · [ROADMAP.md](docs/ROADMAP.md) · [COVERAGE-TESTS.md](docs/COVERAGE-TESTS.md) · [PLATFORM-NOTES.md](docs/PLATFORM-NOTES.md) ·
+[SERVER-ARM.md](docs/SERVER-ARM.md) (server side of the arm: `gostpx-arm` on the node, entered
+through the SNI relay, [ADR-026](docs/DECISIONS.md#adr-026)).
 
 ## License
 

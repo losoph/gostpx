@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/losoph/gostpx/internal/config"
 	"github.com/losoph/gostpx/internal/engine"
+	"github.com/losoph/gostpx/internal/netwatch"
 	"github.com/losoph/gostpx/internal/state"
 	"github.com/losoph/gostpx/internal/sysproxy"
 )
@@ -90,6 +94,12 @@ type Session struct {
 	reconnectBackoffs []time.Duration
 	networkDown       bool
 
+	reconnectKick chan struct{}
+	netWatcher    *netwatch.Watcher
+	netWatchDone  chan struct{}
+
+	pidIdentity string
+
 	active bool
 	events chan Event
 
@@ -105,9 +115,10 @@ type Session struct {
 // New creates a new unstarted session manager.
 func New(configPath, statePath string) *Session {
 	return &Session{
-		configPath: configPath,
-		statePath:  statePath,
-		events:     make(chan Event, 16),
+		configPath:    configPath,
+		statePath:     statePath,
+		events:        make(chan Event, 16),
+		reconnectKick: make(chan struct{}, 1),
 	}
 }
 
@@ -196,17 +207,80 @@ func (s *Session) cancelReconnectLocked() {
 	s.reconnectAttempt = 0
 	s.nextReconnect = time.Time{}
 	s.reconnectReason = ""
-	if st, _ := state.Load(s.statePath); st != nil && (st.Reconnecting || st.ReconnectAttempt != 0) {
-		if st.PID == os.Getpid() || st.PID == 0 || !checkPIDAlive(st.PID) {
-			st.Reconnecting = false
-			st.ReconnectAttempt = 0
-			st.NextReconnect = time.Time{}
-			if !s.active {
-				st.PID = 0
+	if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+		if st, _ := state.Load(s.statePath); st != nil && (st.Reconnecting || st.ReconnectAttempt != 0) {
+			if st.PID == os.Getpid() || st.PID == 0 || !checkPIDAlive(st.PID) {
+				st.Reconnecting = false
+				st.ReconnectAttempt = 0
+				st.NextReconnect = time.Time{}
+				if !s.active {
+					st.PID = 0
+					st.PIDIdentity = ""
+				}
+				_ = state.Save(s.statePath, st)
 			}
-			_ = state.Save(s.statePath, st)
 		}
+		unlock()
 	}
+}
+
+// reconnectKickMinInterval bounds how often network hints may trigger an
+// immediate VerifyUpstream when the reconnect loop is waiting between attempts.
+var reconnectKickMinInterval = 500 * time.Millisecond
+
+func (s *Session) ownPIDIdentity() string {
+	if s.pidIdentity != "" {
+		return s.pidIdentity
+	}
+	id, _ := currentProcessIdentity(os.Getpid())
+	return id
+}
+
+// ensureNetWatchLocked starts the network hint watcher once for this session.
+// Events only kick the reconnect loop; they are not treated as proof of working
+// connectivity (ADR-027).
+func (s *Session) ensureNetWatchLocked() {
+	if s.netWatcher != nil || s.closing.Load() {
+		return
+	}
+	w, err := netwatch.New()
+	if err != nil {
+		return
+	}
+	s.netWatcher = w
+	done := make(chan struct{})
+	s.netWatchDone = done
+	go func() {
+		events := w.Events()
+		for {
+			select {
+			case <-done:
+				return
+			case _, ok := <-events:
+				if !ok {
+					return
+				}
+				select {
+				case s.reconnectKick <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+}
+
+// stopNetWatchLocked closes the watcher and waits for its goroutines.
+func (s *Session) stopNetWatchLocked() {
+	if s.netWatcher == nil {
+		return
+	}
+	w := s.netWatcher
+	s.netWatcher = nil
+	if s.netWatchDone != nil {
+		close(s.netWatchDone)
+		s.netWatchDone = nil
+	}
+	_ = w.Close()
 }
 
 func (s *Session) handleConfigReload(newCfg *config.Config, requiresRestart bool) {
@@ -265,30 +339,43 @@ func (s *Session) rollbackSession(
 	if eng != nil {
 		_ = eng.Stop()
 	}
-	var unsetErr error
-	if snap != nil {
-		unsetErr = sysproxy.Unset(snap, httpListen, socksListen)
-	}
+	if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+		var unsetErr error
+		if snap != nil {
+			unsetErr = sysproxy.Unset(snap, httpListen, socksListen)
+		}
 
-	st, _ := state.Load(s.statePath)
-	if st == nil {
-		st = state.DefaultState()
+		st, _ := state.Load(s.statePath)
+		if st == nil {
+			st = state.DefaultState()
+		}
+		st.ActiveSession = false
+		st.PID = 0
+		st.PIDIdentity = ""
+		st.SessionID = ""
+		st.LastDisconnectReason = reason
+		st.CachedExternalIP = ""
+		st.CachedCountry = ""
+		st.NetworkDown = false
+		st.Reconnecting = false
+		st.ReconnectAttempt = 0
+		st.NextReconnect = time.Time{}
+		if unsetErr != nil {
+			// Keep the snapshot and the exact addresses used for cleanup so a later
+			// recovery attempt can still match the remaining system proxy.
+			st.SysproxySnapshot = snap
+			st.HTTPListen = httpListen
+			st.SOCKSListen = socksListen
+		} else {
+			st.SysproxySnapshot = nil
+			st.HTTPListen = ""
+			st.SOCKSListen = ""
+		}
+		_ = state.Save(s.statePath, st)
+		unlock()
 	}
-	st.ActiveSession = false
-	st.PID = 0
-	st.LastDisconnectReason = reason
-	st.CachedExternalIP = ""
-	st.CachedCountry = ""
-	st.NetworkDown = false
-	st.Reconnecting = false
-	st.ReconnectAttempt = 0
-	st.NextReconnect = time.Time{}
-	if unsetErr != nil {
-		st.SysproxySnapshot = snap
-	} else {
-		st.SysproxySnapshot = nil
-	}
-	_ = state.Save(s.statePath, st)
+	// If the state lock failed, proxy and state.json are left untouched for
+	// explicit recovery; local session fields are still cleared below.
 
 	s.restartPending = false
 	s.pendingCfg = nil
@@ -337,19 +424,23 @@ func (s *Session) Restart(ctx context.Context) error {
 		cfg, _, err := config.Load(s.configPath)
 		if err == nil && cfg != nil && cfg.Mode == config.ModeOff {
 			s.cancelReconnectLocked()
-			st, _ := state.Load(s.statePath)
-			if st != nil {
-				isForeign := checkPIDAlive(st.PID) && st.PID != os.Getpid()
-				if !isForeign && (st.PID == os.Getpid() || st.PID == 0) {
-					if st.Reconnecting || st.ReconnectAttempt != 0 {
-						st.Reconnecting = false
-						st.ReconnectAttempt = 0
-						st.NextReconnect = time.Time{}
-						st.LastDisconnectReason = "user disabled"
-						st.PID = 0
-						_ = state.Save(s.statePath, st)
+			if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+				st, _ := state.Load(s.statePath)
+				if st != nil {
+					isForeign := checkPIDAlive(st.PID) && st.PID != os.Getpid()
+					if !isForeign && (st.PID == os.Getpid() || st.PID == 0) {
+						if st.Reconnecting || st.ReconnectAttempt != 0 {
+							st.Reconnecting = false
+							st.ReconnectAttempt = 0
+							st.NextReconnect = time.Time{}
+							st.LastDisconnectReason = "user disabled"
+							st.PID = 0
+							st.PIDIdentity = ""
+							_ = state.Save(s.statePath, st)
+						}
 					}
 				}
+				unlock()
 			}
 			s.emitEvent(Event{Type: EventDisconnected, Reason: "user disabled"})
 			s.mu.Unlock()
@@ -444,7 +535,7 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	if st == nil {
 		st = state.DefaultState()
 	}
-	if origSnap == nil && st.ActiveSession && checkPIDAlive(st.PID) && st.PID != os.Getpid() {
+	if st.ActiveSession && RecordOwnerLiveness(st) != OwnerDead && !(isRestart && st.PID == os.Getpid()) {
 		return fmt.Errorf("%w (PID %d)", ErrAlreadyActive, st.PID)
 	}
 
@@ -499,6 +590,28 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, nil, err.Error())
 		}
 		return fmt.Errorf("чтение пароля: %w", err)
+	}
+
+	sessionID, err := newSessionID()
+	if err != nil {
+		if origSnap != nil {
+			s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, nil, err.Error())
+		}
+		return fmt.Errorf("генерация идентификатора сессии: %w", err)
+	}
+	pidIdentity, idErr := currentProcessIdentity(os.Getpid())
+	if idErr == nil && pidIdentity == "" {
+		idErr = errors.New("пустая идентичность процесса")
+	}
+	if idErr != nil {
+		if processIdentitySupported {
+			if origSnap != nil {
+				s.rollbackRestart(origSnap, oldHTTPListen, oldSOCKSListen, nil, idErr.Error())
+			}
+			return fmt.Errorf("идентичность процесса: %w", idErr)
+		}
+		// OS without process identity support: fall back to PID-only mode.
+		pidIdentity = ""
 	}
 
 	// 4. Pre-flight handshake verification (A1)
@@ -580,6 +693,32 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	}
 
 	// 6. Set system proxy (ADR-015: capture snapshot before modifying system settings, or reuse preserved)
+	unlockState, lockErr := state.Lock(s.statePath)
+	if lockErr != nil {
+		_ = eng.Stop()
+		return fmt.Errorf("блокировка состояния: %w", lockErr)
+	}
+	lockReleased := false
+	releaseStateLock := func() {
+		if !lockReleased {
+			lockReleased = true
+			unlockState()
+		}
+	}
+	defer releaseStateLock()
+	// Ownership re-check under the inter-process lock: another process may have
+	// become the active owner while this one was starting the engine.
+	curSt, loadErr := state.Load(s.statePath)
+	if loadErr != nil {
+		releaseStateLock()
+		_ = eng.Stop()
+		return fmt.Errorf("перечитывание состояния: %w", loadErr)
+	}
+	if curSt != nil && curSt.ActiveSession && RecordOwnerLiveness(curSt) != OwnerDead && !(isRestart && curSt.PID == os.Getpid()) {
+		releaseStateLock()
+		_ = eng.Stop()
+		return fmt.Errorf("%w (PID %d)", ErrAlreadyActive, curSt.PID)
+	}
 	var snap *sysproxy.Snapshot
 	if origSnap != nil {
 		snap = origSnap
@@ -587,15 +726,21 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 		var snapErr error
 		snap, snapErr = sysproxy.TakeSnapshot()
 		if snapErr != nil {
+			releaseStateLock()
 			_ = eng.Stop()
 			return fmt.Errorf("take system proxy snapshot: %w", snapErr)
 		}
-		if isRestart && snap != nil {
+		// Always sanitize: even on a fresh start the snapshot may capture a stale
+		// proxy pointing at our own listener ports, which Stop would restore as a self-proxy.
+		// Only the actual bound addresses (old and current) are our listeners: a
+		// foreign proxy on the configured fallback conflict port must survive.
+		if snap != nil {
 			sysproxy.SanitizeSnapshot(snap, oldHTTPListen, oldSOCKSListen, httpListen, socksListen)
 		}
 	}
 
 	if err := sysproxy.Set(httpListen, socksListen); err != nil {
+		releaseStateLock()
 		if origSnap != nil {
 			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
 				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
@@ -610,6 +755,7 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 
 	// If session was closed during sysproxy.Set, immediately roll back sysproxy and engine
 	if s.closing.Load() {
+		releaseStateLock()
 		if origSnap != nil {
 			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
 				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
@@ -625,6 +771,7 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 		if reason == "" {
 			reason = "user disabled"
 		}
+		releaseStateLock()
 		if origSnap != nil {
 			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
 				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
@@ -639,6 +786,8 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	// 7. Update state.json
 	st.ActiveSession = true
 	st.PID = os.Getpid()
+	st.PIDIdentity = pidIdentity
+	st.SessionID = sessionID
 	st.Mode = config.ModeSysproxy
 	st.HTTPListen = httpListen
 	st.SOCKSListen = socksListen
@@ -652,6 +801,7 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	st.ReconnectAttempt = 0
 	st.NextReconnect = time.Time{}
 	if err := state.Save(s.statePath, st); err != nil {
+		releaseStateLock()
 		if origSnap != nil {
 			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
 				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
@@ -663,8 +813,10 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 		return fmt.Errorf("сохранение состояния сессии: %w", err)
 	}
 
-	// Final check before committing: if stop was requested right before commit, roll back
+	// Final check under the state lock: if stop was requested right before
+	// commit, release the lock and roll back.
 	if s.closing.Load() {
+		releaseStateLock()
 		if origSnap != nil {
 			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
 				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
@@ -680,6 +832,7 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 		if reason == "" {
 			reason = "user disabled"
 		}
+		releaseStateLock()
 		if origSnap != nil {
 			if httpListen != oldHTTPListen || socksListen != oldSOCKSListen {
 				_ = sysproxy.Unset(origSnap, httpListen, socksListen)
@@ -690,12 +843,14 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 		}
 		return errors.New(reason)
 	}
+	releaseStateLock()
 
 	runtimeCfg := *cfg
 	runtimeCfg.Sysproxy.HTTPListen = httpListen
 	runtimeCfg.Sysproxy.SOCKSListen = socksListen
 	s.cfg = &runtimeCfg
 	s.plainSecret = plainSecret
+	s.pidIdentity = pidIdentity
 	s.engine = eng
 	s.active = true
 	s.restarting = false
@@ -724,6 +879,7 @@ func (s *Session) startWithSnapshot(ctx context.Context, origSnap *sysproxy.Snap
 	}
 
 	// 9. Monitor engine events (fast disconnect detection per ARCHITECTURE §7)
+	s.ensureNetWatchLocked()
 	go s.monitorEngineEvents(eng)
 
 	s.emitEvent(Event{Type: EventConnected, RTT: initialRTT})
@@ -737,10 +893,13 @@ func (s *Session) monitorEngineEvents(eng *engine.Engine) {
 			s.mu.Lock()
 			if s.engine == eng && s.active {
 				s.networkDown = true
-				st, _ := state.Load(s.statePath)
-				if st != nil {
-					st.NetworkDown = true
-					_ = state.Save(s.statePath, st)
+				if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+					st, _ := state.Load(s.statePath)
+					if st != nil {
+						st.NetworkDown = true
+						_ = state.Save(s.statePath, st)
+					}
+					unlock()
 				}
 			}
 			s.mu.Unlock()
@@ -750,10 +909,13 @@ func (s *Session) monitorEngineEvents(eng *engine.Engine) {
 			s.mu.Lock()
 			if s.engine == eng && s.active {
 				s.networkDown = false
-				st, _ := state.Load(s.statePath)
-				if st != nil {
-					st.NetworkDown = false
-					_ = state.Save(s.statePath, st)
+				if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+					st, _ := state.Load(s.statePath)
+					if st != nil {
+						st.NetworkDown = false
+						_ = state.Save(s.statePath, st)
+					}
+					unlock()
 				}
 			}
 			s.mu.Unlock()
@@ -783,6 +945,22 @@ func (s *Session) monitorEngineEvents(eng *engine.Engine) {
 				httpListen = s.cfg.Sysproxy.HTTPListen
 				socksListen = s.cfg.Sysproxy.SOCKSListen
 			}
+			unlockState, lockErr := state.Lock(s.statePath)
+			if lockErr != nil {
+				// Without the state lock do not touch the system proxy or state.json:
+				// leave the record for explicit recovery (ADR-027).
+				fmt.Fprintf(os.Stderr, "gostpx: блокировка состояния при обрыве: %v — прокси и state не изменены\n", lockErr)
+				if s.watcher != nil {
+					s.watcher.Stop()
+					s.watcher = nil
+				}
+				s.stopNetWatchLocked()
+				_ = eng.Stop()
+				s.engine = nil
+				s.mu.Unlock()
+				s.emitEvent(Event{Type: EventDisconnected, Reason: evt.Reason})
+				return
+			}
 			unsetErr := sysproxy.Unset(snap, httpListen, socksListen)
 			if unsetErr != nil {
 				fmt.Fprintf(os.Stderr, "gostpx: ошибка снятия системного прокси при обрыве соединения: %v\n", unsetErr)
@@ -800,19 +978,27 @@ func (s *Session) monitorEngineEvents(eng *engine.Engine) {
 			}
 			st.ActiveSession = false
 			st.PID = 0
+			st.PIDIdentity = ""
+			st.SessionID = ""
 			st.NetworkDown = false
 			if unsetErr != nil {
 				st.LastDisconnectReason = fmt.Sprintf("%s (ошибка снятия прокси: %v)", evt.Reason, unsetErr)
-				// Do not clear SysproxySnapshot on error so next run can recover
+				// Keep snapshot and bound addresses for a later recovery attempt.
+				st.SysproxySnapshot = snap
+				st.HTTPListen = httpListen
+				st.SOCKSListen = socksListen
 			} else {
 				st.LastDisconnectReason = evt.Reason
 				st.SysproxySnapshot = nil
+				st.HTTPListen = ""
+				st.SOCKSListen = ""
 			}
 			st.CachedExternalIP = ""
 			st.CachedCountry = ""
 			if err := state.Save(s.statePath, st); err != nil {
 				fmt.Fprintf(os.Stderr, "gostpx: ошибка сохранения состояния при обрыве соединения: %v\n", err)
 			}
+			unlockState()
 
 			// Check auto-reconnect eligibility:
 			// Not user-stopped, not auth rejected, not config error, not restartPending
@@ -838,6 +1024,12 @@ func (s *Session) startReconnectLoopLocked(lastReason string) {
 		return
 	}
 	s.cancelReconnectLocked()
+	// Drop a stale kick from before this loop started.
+	select {
+	case <-s.reconnectKick:
+	default:
+	}
+	s.ensureNetWatchLocked()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s.reconnectCancel = cancel
@@ -849,19 +1041,20 @@ func (s *Session) startReconnectLoopLocked(lastReason string) {
 	nextTime := time.Now().Add(delay)
 	s.nextReconnect = nextTime
 
-	st, _ := state.Load(s.statePath)
-	if st == nil {
-		st = state.DefaultState()
+	if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+		st, _ := state.Load(s.statePath)
+		st.PID = os.Getpid()
+		st.PIDIdentity = s.ownPIDIdentity()
+		st.Reconnecting = true
+		st.ReconnectAttempt = 1
+		st.NextReconnect = nextTime
+		st.NetworkDown = false
+		if st.LastDisconnectReason == "" || !strings.Contains(st.LastDisconnectReason, "ошибка снятия прокси") {
+			st.LastDisconnectReason = lastReason
+		}
+		_ = state.Save(s.statePath, st)
+		unlock()
 	}
-	st.PID = os.Getpid()
-	st.Reconnecting = true
-	st.ReconnectAttempt = 1
-	st.NextReconnect = nextTime
-	st.NetworkDown = false
-	if st.LastDisconnectReason == "" || !strings.Contains(st.LastDisconnectReason, "ошибка снятия прокси") {
-		st.LastDisconnectReason = lastReason
-	}
-	_ = state.Save(s.statePath, st)
 
 	cfg := s.cfg
 	plainSecret := s.plainSecret
@@ -871,6 +1064,7 @@ func (s *Session) startReconnectLoopLocked(lastReason string) {
 
 func (s *Session) runReconnectLoop(ctx context.Context, cfg *config.Config, plainSecret string, backoffs []time.Duration) {
 	attempt := 1
+	var lastProbe time.Time
 
 	for {
 		s.mu.Lock()
@@ -889,14 +1083,33 @@ func (s *Session) runReconnectLoop(ctx context.Context, cfg *config.Config, plai
 		}
 
 		timer := time.NewTimer(delay)
+		kicked := false
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
+		case <-s.reconnectKick:
+			timer.Stop()
+			kicked = true
+			// A network hint must not turn into a probe storm: keep a small
+			// minimum interval between upstream verifications.
+			if wait := reconnectKickMinInterval - time.Since(lastProbe); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
 		}
 
 		s.mu.Lock()
+		if kicked {
+			attempt = 1
+			if ctx.Err() == nil {
+				s.reconnectAttempt = 1
+			}
+		}
 		if s.closing.Load() || s.stopRequested || s.restartPending || ctx.Err() != nil {
 			s.mu.Unlock()
 			return
@@ -906,14 +1119,16 @@ func (s *Session) runReconnectLoop(ctx context.Context, cfg *config.Config, plai
 		if cfg == nil {
 			s.mu.Lock()
 			s.cancelReconnectLocked()
-			st, _ := state.Load(s.statePath)
-			if st != nil {
+			if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+				st, _ := state.Load(s.statePath)
 				st.PID = 0
+				st.PIDIdentity = ""
 				st.Reconnecting = false
 				st.ReconnectAttempt = 0
 				st.NextReconnect = time.Time{}
 				st.LastDisconnectReason = "нет конфига"
 				_ = state.Save(s.statePath, st)
+				unlock()
 			}
 			s.mu.Unlock()
 			return
@@ -927,6 +1142,7 @@ func (s *Session) runReconnectLoop(ctx context.Context, cfg *config.Config, plai
 		verifyCtx, verifyCancel := context.WithTimeout(ctx, verifyTimeout)
 		rtt, err := doVerifyUpstream(verifyCtx, cfg.Proxy, plainSecret, verifyTimeout)
 		verifyCancel()
+		lastProbe = time.Now()
 
 		if ctx.Err() != nil {
 			return
@@ -936,14 +1152,16 @@ func (s *Session) runReconnectLoop(ctx context.Context, cfg *config.Config, plai
 			if errors.Is(err, engine.ErrCredentialsRejected) || strings.Contains(err.Error(), "отказ в авторизации") {
 				s.mu.Lock()
 				s.cancelReconnectLocked()
-				st, _ := state.Load(s.statePath)
-				if st != nil {
+				if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+					st, _ := state.Load(s.statePath)
 					st.PID = 0
+					st.PIDIdentity = ""
 					st.Reconnecting = false
 					st.ReconnectAttempt = 0
 					st.NextReconnect = time.Time{}
 					st.LastDisconnectReason = fmt.Sprintf("отказ в авторизации: %v", err)
 					_ = state.Save(s.statePath, st)
+					unlock()
 				}
 				s.mu.Unlock()
 				return
@@ -967,14 +1185,16 @@ func (s *Session) runReconnectLoop(ctx context.Context, cfg *config.Config, plai
 			s.nextReconnect = nextTime
 			s.reconnectReason = err.Error()
 
-			st, _ := state.Load(s.statePath)
-			if st != nil {
+			if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+				st, _ := state.Load(s.statePath)
 				st.PID = os.Getpid()
+				st.PIDIdentity = s.ownPIDIdentity()
 				st.Reconnecting = true
 				st.ReconnectAttempt = attempt
 				st.NextReconnect = nextTime
 				st.LastDisconnectReason = err.Error()
 				_ = state.Save(s.statePath, st)
+				unlock()
 			}
 			s.mu.Unlock()
 			continue
@@ -1022,14 +1242,16 @@ func (s *Session) runReconnectLoop(ctx context.Context, cfg *config.Config, plai
 			s.nextReconnect = nextTime
 			s.reconnectReason = startErr.Error()
 
-			st, _ := state.Load(s.statePath)
-			if st != nil {
+			if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+				st, _ := state.Load(s.statePath)
 				st.PID = os.Getpid()
+				st.PIDIdentity = s.ownPIDIdentity()
 				st.Reconnecting = true
 				st.ReconnectAttempt = attempt
 				st.NextReconnect = nextTime
 				st.LastDisconnectReason = startErr.Error()
 				_ = state.Save(s.statePath, st)
+				unlock()
 			}
 			s.mu.Unlock()
 			continue
@@ -1038,12 +1260,13 @@ func (s *Session) runReconnectLoop(ctx context.Context, cfg *config.Config, plai
 		// Successfully reconnected!
 		s.mu.Lock()
 		s.reconnectStarting = false
-		st, _ := state.Load(s.statePath)
-		if st != nil {
+		if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+			st, _ := state.Load(s.statePath)
 			st.Reconnecting = false
 			st.ReconnectAttempt = 0
 			st.NextReconnect = time.Time{}
 			_ = state.Save(s.statePath, st)
+			unlock()
 		}
 		s.mu.Unlock()
 
@@ -1061,6 +1284,7 @@ func (s *Session) SetClosing() {
 	s.closing.Store(true)
 	s.mu.Lock()
 	s.cancelReconnectLocked()
+	s.stopNetWatchLocked()
 	s.mu.Unlock()
 }
 
@@ -1082,13 +1306,21 @@ func (s *Session) Stop(reason string) error {
 	s.mu.Lock()
 
 	s.cancelReconnectLocked()
+	s.stopNetWatchLocked()
 	s.networkDown = false
+
+	unlockState, lockErr := state.Lock(s.statePath)
+	if lockErr != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("блокировка состояния: %w", lockErr)
+	}
 
 	if s.restarting || s.reconnectStarting {
 		s.stopRequested = true
 		if s.stopReason == "" {
 			s.stopReason = reason
 		}
+		unlockState()
 		s.mu.Unlock()
 		return nil
 	}
@@ -1103,6 +1335,7 @@ func (s *Session) Stop(reason string) error {
 	// active session. Stop() must not clear that process's state or unset its
 	// system proxy; explicit cross-process shutdown uses StopActiveSession.
 	if !s.active && s.engine == nil && HasForeignLiveOwner(st) {
+		unlockState()
 		s.mu.Unlock()
 		return nil
 	}
@@ -1125,7 +1358,9 @@ func (s *Session) Stop(reason string) error {
 	}
 
 	var firstErr error
+	var unsetErr error
 	if err := sysproxy.Unset(snap, httpListen, socksListen); err != nil {
+		unsetErr = err
 		firstErr = err
 	}
 
@@ -1152,17 +1387,31 @@ func (s *Session) Stop(reason string) error {
 	}
 	st.ActiveSession = false
 	st.PID = 0
-	st.LastDisconnectReason = reason
+	st.PIDIdentity = ""
+	st.SessionID = ""
 	st.CachedExternalIP = ""
 	st.CachedCountry = ""
-	st.SysproxySnapshot = nil
 	st.NetworkDown = false
 	st.Reconnecting = false
 	st.ReconnectAttempt = 0
 	st.NextReconnect = time.Time{}
+	if unsetErr != nil {
+		// Keep the snapshot and bound addresses so a later recovery attempt can
+		// still restore the pre-session proxy.
+		st.LastDisconnectReason = fmt.Sprintf("%s (ошибка снятия прокси: %v)", reason, unsetErr)
+		st.SysproxySnapshot = snap
+		st.HTTPListen = httpListen
+		st.SOCKSListen = socksListen
+	} else {
+		st.LastDisconnectReason = reason
+		st.SysproxySnapshot = nil
+		st.HTTPListen = ""
+		st.SOCKSListen = ""
+	}
 	if err := state.Save(s.statePath, st); err != nil {
 		firstErr = errors.Join(firstErr, fmt.Errorf("сохранение состояния: %w", err))
 	}
+	unlockState()
 	s.mu.Unlock()
 
 	if eng != nil {
@@ -1248,11 +1497,14 @@ func (s *Session) ResetIPCache() {
 	s.cachedIP = ""
 	s.cachedCountry = ""
 	s.cachedIPTime = time.Time{}
-	st, err := state.Load(s.statePath)
-	if err == nil && (st.CachedExternalIP != "" || st.CachedCountry != "") {
-		st.CachedExternalIP = ""
-		st.CachedCountry = ""
-		_ = state.Save(s.statePath, st)
+	if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+		st, err := state.Load(s.statePath)
+		if err == nil && (st.CachedExternalIP != "" || st.CachedCountry != "") {
+			st.CachedExternalIP = ""
+			st.CachedCountry = ""
+			_ = state.Save(s.statePath, st)
+		}
+		unlock()
 	}
 }
 
@@ -1283,11 +1535,14 @@ func (s *Session) GetExternalIP(ctx context.Context, force bool) (string, string
 	s.cachedCountry = country
 	s.cachedIPTime = time.Now()
 	s.cachedIPWasProxy = isActive
-	st, err := state.Load(s.statePath)
-	if err == nil {
-		st.CachedExternalIP = ip
-		st.CachedCountry = country
-		_ = state.Save(s.statePath, st)
+	if unlock, lockErr := state.Lock(s.statePath); lockErr == nil {
+		st, err := state.Load(s.statePath)
+		if err == nil {
+			st.CachedExternalIP = ip
+			st.CachedCountry = country
+			_ = state.Save(s.statePath, st)
+		}
+		unlock()
 	}
 	s.mu.Unlock()
 
@@ -1402,45 +1657,225 @@ func HasForeignLiveOwner(st *state.State) bool {
 	if st == nil || !st.ActiveSession || st.PID <= 0 || st.PID == os.Getpid() {
 		return false
 	}
-	return checkPIDAlive(st.PID)
+	return RecordOwnerLiveness(st) != OwnerDead
+}
+
+// OwnerLiveness classifies the owner process recorded in state.json.
+type OwnerLiveness int
+
+const (
+	// OwnerDead: PID is not alive or belongs to another process (identity mismatch).
+	OwnerDead OwnerLiveness = iota
+	// OwnerAlive: PID is alive and (when recorded) identity matches.
+	OwnerAlive
+	// OwnerUnknown: PID is alive but its identity could not be read (transient OS error).
+	OwnerUnknown
+)
+
+// RecordOwnerLiveness classifies the recorded owner without conflating a
+// transient identity read error with a dead process.
+func RecordOwnerLiveness(st *state.State) OwnerLiveness {
+	if st == nil || st.PID <= 0 {
+		return OwnerDead
+	}
+	if !checkPIDAlive(st.PID) {
+		return OwnerDead
+	}
+	if st.PIDIdentity == "" {
+		return OwnerAlive // legacy/PID-only record
+	}
+	curID, err := currentProcessIdentity(st.PID)
+	if err != nil || curID == "" {
+		return OwnerUnknown
+	}
+	if curID != st.PIDIdentity {
+		return OwnerDead // reused PID of an unrelated process
+	}
+	return OwnerAlive
+}
+
+// RecordOwnerAlive reports whether the recorded owner is definitely alive.
+func RecordOwnerAlive(st *state.State) bool {
+	return RecordOwnerLiveness(st) == OwnerAlive
 }
 
 // StopActiveSession cleanly requests the running session process (e.g. foreground CLI or tray)
 // to terminate, and guarantees system proxy is unset.
+type ownerClass int
+
+const (
+	ownerNotOwned ownerClass = iota
+	ownerVerified
+	ownerAmbiguous
+)
+
+// classifyRecordOwner decides whether the PID recorded in st belongs to a live
+// gostpx owner process. A reused PID of an unrelated process (identity mismatch)
+// is reported as ownerNotOwned; unknown identity (legacy record or OS error) is
+// reported as ownerAmbiguous so callers fail closed without touching anything.
+func classifyRecordOwner(st *state.State, pid int) (ownerClass, error) {
+	if st == nil || !(st.ActiveSession || st.Reconnecting) || pid <= 0 {
+		return ownerNotOwned, nil
+	}
+	if pid == os.Getpid() {
+		return ownerVerified, nil
+	}
+	if !checkPIDAlive(pid) {
+		return ownerNotOwned, nil
+	}
+	if st.PIDIdentity == "" {
+		if !processIdentitySupported {
+			// PID-only mode on an OS without process identity support.
+			return ownerVerified, nil
+		}
+		return ownerAmbiguous, fmt.Errorf("запись владельца PID %d без pid_identity (старый формат или идентичность не записана)", pid)
+	}
+	curID, err := currentProcessIdentity(pid)
+	if err != nil || curID == "" {
+		if err == nil {
+			err = errors.New("пустая идентичность")
+		}
+		return ownerAmbiguous, fmt.Errorf("не удалось получить идентичность процесса PID %d: %v", pid, err)
+	}
+	if curID != st.PIDIdentity {
+		// PID belongs to an unrelated process now; the recorded owner is gone.
+		return ownerNotOwned, nil
+	}
+	return ownerVerified, nil
+}
+
+// sameStopRecord reports whether two state records describe the exact same
+// session record (ownership flags, identity, bound addresses and snapshot).
+func sameStopRecord(a, b *state.State) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.ActiveSession == b.ActiveSession &&
+		a.Reconnecting == b.Reconnecting &&
+		a.PID == b.PID &&
+		a.SessionID == b.SessionID &&
+		a.PIDIdentity == b.PIDIdentity &&
+		a.HTTPListen == b.HTTPListen &&
+		a.SOCKSListen == b.SOCKSListen &&
+		a.NetworkDown == b.NetworkDown &&
+		a.ReconnectAttempt == b.ReconnectAttempt &&
+		a.NextReconnect.Equal(b.NextReconnect) &&
+		reflect.DeepEqual(a.SysproxySnapshot, b.SysproxySnapshot)
+}
+
 func StopActiveSession(statePath string, reason string) error {
 	st, err := state.Load(statePath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("чтение состояния: %w", err)
 	}
-	if st != nil && st.PID > 0 && checkPIDAlive(st.PID) && st.PID != os.Getpid() {
-		_ = terminatePID(st.PID)
-		for i := 0; i < 15; i++ {
-			if !checkPIDAlive(st.PID) {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if checkPIDAlive(st.PID) {
-			return fmt.Errorf("процесс PID %d не завершился", st.PID)
-		}
-	}
-	var snap *sysproxy.Snapshot
+	var targetPID int
 	if st != nil {
-		snap = st.SysproxySnapshot
+		targetPID = st.PID
 	}
+	pidReusedDuringWait := false
+	if st != nil && (st.ActiveSession || st.Reconnecting) && targetPID > 0 && targetPID != os.Getpid() {
+		cls, clsErr := classifyRecordOwner(st, targetPID)
+		switch cls {
+		case ownerAmbiguous:
+			return fmt.Errorf("не могу подтвердить владельца сессии PID %d: %w", targetPID, clsErr)
+		case ownerVerified:
+			expectedIdentity := st.PIDIdentity
+			_ = terminatePID(targetPID)
+			deadline := time.Now().Add(stopWaitTimeout)
+			for checkPIDAlive(targetPID) {
+				// The PID may be reused by another process after our owner exits:
+				// re-check its start-time identity on every step and stop waiting
+				// once it no longer matches the owner we signalled.
+				if curID, idErr := currentProcessIdentity(targetPID); idErr == nil && curID != "" && curID != expectedIdentity {
+					pidReusedDuringWait = true
+					break
+				}
+				if time.Now().After(deadline) {
+					// Do not touch the proxy or state of a process that is still unwinding.
+					return fmt.Errorf("процесс PID %d не завершился", targetPID)
+				}
+				time.Sleep(stopPollInterval)
+			}
+		case ownerNotOwned:
+			// Dead owner or a reused PID of an unrelated process: nothing to signal.
+		}
+	}
+
+	// Serialize with a new session's Start under the inter-process state lock:
+	// ownership check, proxy change and state rewrite must be one critical section.
+	unlockState, lockErr := state.Lock(statePath)
+	if lockErr != nil {
+		return fmt.Errorf("блокировка состояния: %w", lockErr)
+	}
+	defer unlockState()
+
+	// The owner process is gone: re-read state to make sure no new session took
+	// over while we waited (different PID, reused PID or a new session_id).
+	curSt, loadErr := state.Load(statePath)
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		// Cannot verify ownership: do not touch anything.
+		return fmt.Errorf("перечитывание состояния: %w", loadErr)
+	}
+	if pidReusedDuringWait {
+		// The recorded PID was reused while we waited: fail closed before any
+		// ownership branch; proxy and state stay untouched for a retry.
+		return fmt.Errorf("PID %d переиспользован другим процессом во время ожидания; прокси и состояние не изменены", targetPID)
+	}
+	if curSt != nil {
+		if (curSt.ActiveSession || curSt.Reconnecting) && curSt.PID == os.Getpid() {
+			// The current process owns the live session; an external stop must not
+			// unset its proxy or clear its state (use Session.Stop in-process).
+			return nil
+		}
+		changed := !sameStopRecord(st, curSt)
+		if changed {
+			cls, clsErr := classifyRecordOwner(curSt, curSt.PID)
+			switch cls {
+			case ownerAmbiguous:
+				return fmt.Errorf("не могу подтвердить владельца сессии PID %d: %w", curSt.PID, clsErr)
+			case ownerVerified:
+				// A new/other live owner appeared: leave its proxy and state alone.
+				return nil
+			}
+			// The record was replaced by another session's inactive/dead record:
+			// it is not ours to clean. Report an explicit error; its own
+			// stop/recovery handles the proxy.
+			return fmt.Errorf("запись состояния изменена другим процессом (PID %d); прокси и состояние не изменены", curSt.PID)
+		}
+		cls, clsErr := classifyRecordOwner(curSt, curSt.PID)
+		switch cls {
+		case ownerAmbiguous:
+			return fmt.Errorf("не могу подтвердить владельца сессии PID %d: %w", curSt.PID, clsErr)
+		case ownerVerified:
+			// A live verified owner appeared (or survived): leave proxy and state alone.
+			return nil
+		}
+		st = curSt
+	}
+
+	var snap *sysproxy.Snapshot
 	var httpListen, socksListen string
 	if st != nil {
+		snap = st.SysproxySnapshot
 		httpListen = st.HTTPListen
 		socksListen = st.SOCKSListen
 	}
-	configPath, _ := config.DefaultConfigPath()
-	if cfg, _, err := config.Load(configPath); err == nil && cfg != nil {
-		if httpListen == "" {
-			httpListen = cfg.Sysproxy.HTTPListen
+	if httpListen == "" || socksListen == "" {
+		configPath, _ := config.DefaultConfigPath()
+		if cfg, _, err := config.Load(configPath); err == nil && cfg != nil {
+			if httpListen == "" {
+				httpListen = cfg.Sysproxy.HTTPListen
+			}
+			if socksListen == "" {
+				socksListen = cfg.Sysproxy.SOCKSListen
+			}
 		}
-		if socksListen == "" {
-			socksListen = cfg.Sysproxy.SOCKSListen
-		}
+	}
+	if httpListen == "" && socksListen == "" {
+		// Never call Unset with empty addresses: empty match would clear any live proxy.
+		defaults := config.DefaultConfig()
+		httpListen = defaults.Sysproxy.HTTPListen
+		socksListen = defaults.Sysproxy.SOCKSListen
 	}
 
 	if unsetErr := sysproxy.Unset(snap, httpListen, socksListen); unsetErr != nil {
@@ -1450,15 +1885,36 @@ func StopActiveSession(statePath string, reason string) error {
 	if st != nil {
 		st.ActiveSession = false
 		st.PID = 0
+		st.PIDIdentity = ""
+		st.SessionID = ""
+		st.HTTPListen = ""
+		st.SOCKSListen = ""
 		st.LastDisconnectReason = reason
 		st.CachedExternalIP = ""
 		st.CachedCountry = ""
 		st.SysproxySnapshot = nil
+		st.NetworkDown = false
+		st.Reconnecting = false
+		st.ReconnectAttempt = 0
+		st.NextReconnect = time.Time{}
 		if saveErr := state.Save(statePath, st); saveErr != nil {
 			return fmt.Errorf("сохранение состояния: %w", saveErr)
 		}
 	}
 	return nil
+}
+
+var (
+	stopWaitTimeout  = 10 * time.Second
+	stopPollInterval = 100 * time.Millisecond
+)
+
+func newSessionID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // RecoveryStatus describes the result of inspecting dangling system proxy settings.
@@ -1474,7 +1930,17 @@ type RecoveryStatus struct {
 // only if the port has no active listener (e.g. third-party proxy).
 func RecoverDanglingProxy(configPath, statePath string) (RecoveryStatus, error) {
 	st, _ := state.Load(statePath)
-	if st != nil && st.ActiveSession && checkPIDAlive(st.PID) {
+	if st != nil && st.ActiveSession && RecordOwnerLiveness(st) != OwnerDead {
+		return RecoveryStatus{}, nil
+	}
+	unlock, lockErr := state.Lock(statePath)
+	if lockErr != nil {
+		return RecoveryStatus{}, fmt.Errorf("блокировка состояния: %w", lockErr)
+	}
+	defer unlock()
+	// Re-check ownership under the lock: a session may have started meanwhile.
+	st, _ = state.Load(statePath)
+	if st != nil && st.ActiveSession && RecordOwnerLiveness(st) != OwnerDead {
 		return RecoveryStatus{}, nil
 	}
 
@@ -1542,6 +2008,7 @@ func RecoverDanglingProxy(configPath, statePath string) (RecoveryStatus, error) 
 		}
 		st.ActiveSession = false
 		st.PID = 0
+		st.PIDIdentity = ""
 		st.LastDisconnectReason = "зависший прокси снят при старте"
 		st.CachedExternalIP = ""
 		st.CachedCountry = ""

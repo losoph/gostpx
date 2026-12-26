@@ -16,6 +16,8 @@ type State struct {
 	Mode                 string             `json:"mode"`
 	ActiveSession        bool               `json:"active_session"`
 	PID                  int                `json:"pid,omitempty"`
+	PIDIdentity          string             `json:"pid_identity,omitempty"`
+	SessionID            string             `json:"session_id,omitempty"`
 	HTTPListen           string             `json:"http_listen,omitempty"`
 	SOCKSListen          string             `json:"socks_listen,omitempty"`
 	CachedExternalIP     string             `json:"cached_external_ip,omitempty"`
@@ -35,6 +37,22 @@ func DefaultState() *State {
 		Mode:          "sysproxy",
 		ActiveSession: false,
 	}
+}
+
+// Update atomically loads state.json under the inter-process lock, applies
+// mutate and saves it back. Do not call while already holding Lock.
+func Update(path string, mutate func(*State)) error {
+	unlock, err := Lock(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, err := Load(path)
+	if err != nil {
+		return err
+	}
+	mutate(st)
+	return Save(path, st)
 }
 
 // DefaultStatePath returns the path to state.json according to OS conventions.

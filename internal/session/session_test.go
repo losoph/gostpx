@@ -530,6 +530,7 @@ func TestStopActiveSessionProcessNotTerminated(t *testing.T) {
 	st := &state.State{
 		ActiveSession: true,
 		PID:           88888,
+		PIDIdentity:   "id-88888",
 		Mode:          config.ModeSysproxy,
 	}
 	if err := state.Save(statePath, st); err != nil {
@@ -541,6 +542,13 @@ func TestStopActiveSessionProcessNotTerminated(t *testing.T) {
 		func(pid int) error { return nil },
 	)
 	defer reset()
+	resetIdentity := SetProcessIdentityForTest(func(pid int) (string, error) {
+		if pid == 88888 {
+			return "id-88888", nil
+		}
+		return "", fmt.Errorf("no test identity for pid %d", pid)
+	})
+	defer resetIdentity()
 
 	err := StopActiveSession(statePath, "test off")
 	if err == nil {

@@ -55,8 +55,17 @@ $ gostpx status --check-ip --json
 {"state":"connected","mode":"sysproxy","proxy":"socks5://proxy.example.net:8000",
  "rtt_ms":42,"uptime_s":1020,"external_ip":"192.0.2.50","external_country":"US",
  "coverage":{"ipv4":false,"ipv6":false,"dns":"system","console":false},
- "warnings":["console_direct","udp_quic_direct","doh_not_applicable"]}
+ "warnings":["console_direct","udp_quic_direct","doh_not_applicable"],
+ "sysproxy_enabled":true,"sysproxy_addr":"127.0.0.1:18080"}
 ```
+
+`sysproxy_enabled` / `sysproxy_addr` — фактическое состояние системного прокси
+([ADR-027](DECISIONS.md#adr-027)); если опросить его не удалось, `sysproxy_enabled`
+отсутствует (неизвестно не равно «выключено»). `status` ничего не меняет в системных
+настройках; если сессия не активна, а прокси включён, выводится `state: "sysproxy_unmanaged"`
+и предупреждение без `all_traffic_direct`. Если сессия активна, а прокси выключен в системе,
+в `warnings` добавляется `sysproxy_disabled`; если включён, но указывает на другой адрес —
+`sysproxy_mismatch`.
 
 При обрыве состояние меняется немедленно, не дожидаясь очередной проверки:
 
@@ -86,6 +95,7 @@ macOS → `notepad` на Windows. После закрытия редактора
 
 ```bash
 gostpx set socks5://user:pass@proxy.example.net:8000
+gostpx set https://user:pass@proxy.example.net:2083
 gostpx set --show                 # что сейчас настроено (без пароля)
 gostpx test                       # проверить доступность, не переключаясь
 

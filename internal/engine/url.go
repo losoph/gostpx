@@ -81,7 +81,16 @@ func BuildProxyURL(cfg config.ProxyConfig, plainSecret string) (*url.URL, error)
 	}
 	port := cfg.Port
 	if port <= 0 || port > 65535 {
-		port = 1080
+		switch cfg.Type {
+		case config.ProxyTypeHTTP:
+			port = 8080
+		case config.ProxyTypeHTTPS:
+			port = 443
+		case config.ProxyTypeSSH:
+			port = 22
+		default:
+			port = 1080
+		}
 	}
 
 	scheme := cfg.Type
@@ -119,7 +128,7 @@ func ParseProxyURL(rawURL string) (proxyCfg config.ProxyConfig, plainPassword st
 	}
 
 	switch u.Scheme {
-	case "socks5", "http", "ssh":
+	case "socks5", "http", "https", "ssh":
 		proxyCfg.Type = u.Scheme
 	default:
 		return proxyCfg, "", fmt.Errorf("unsupported protocol scheme %q", u.Scheme)
@@ -143,6 +152,8 @@ func ParseProxyURL(rawURL string) (proxyCfg config.ProxyConfig, plainPassword st
 		switch proxyCfg.Type {
 		case "http":
 			proxyCfg.Port = 8080
+		case "https":
+			proxyCfg.Port = 443
 		case "ssh":
 			proxyCfg.Port = 22
 		default:

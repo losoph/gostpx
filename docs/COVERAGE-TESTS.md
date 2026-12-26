@@ -129,6 +129,15 @@ Get-NetTCPConnection -OwningProcess (Get-Process Telegram).Id |
 | MR8 | Длительная работа под нагрузкой (CLI `on`, dry sysproxy, запросы каждые 5 с + запрос на запрещённый порт 25 каждые ~20 с) | сессия не рвётся, запреты отдельных адресов обрывом не считаются | ✅ 15 мин, 114/114 кругов, 28 запросов на порт 25 — 2026-09-29, alpha.8-dev (A–F), macOS 26.7.1 arm64, Wi-Fi, апстрим №1 |
 | MR9 | Потеря локальной сети (Wi-Fi) при alpha.8-dev до F | окна потерь до роутера совпадают с обрывами | ✅ подтверждено монитором сети: обрывы только при одновременных `gw=LOSS` и `up=FAIL` (0 случаев «апстрим мёртв при живой сети») — 2026-09-29, Wi-Fi 2,4 ГГц; после правок роутера — 0 потерь за 394 замера |
 | MR10 | Автопереподключение (ADR-018): апстрим пропал на 40 с и вернулся | обрыв → попытки 5/10/20 с → восстановление без действий пользователя; после выхода статус чистый | ✅ восстановление через ~5 с после возврата, CLI «● восстановлено», `reconnecting` очищен — 2026-09-29, alpha.8-dev (A–G), macOS arm64 |
+| MR11 | Медленный `gostpx off` (unit, PID-хуки: процесс выходит через ~0.92 с) | ожидание до 10 с, exit 0, `state.json` очищен, новый владелец не задет | ✅ 2026-12-26, v0.3.3-dev: `TestStopActiveSession_WaitsForSlowGracefulExit`, `TestStopActiveSession_NewSessionTakingOverIsNotTouched`, `TestStopActiveSession_TimeoutLeavesProxyAndStateUntouched`; зомби-PID: `IsPIDAlive` = false на реальном нереапнутом потомке |
+| MR12 | `gostpx status` при неактивной записи и включённом прокси | не печатает «мимо прокси», JSON `sysproxy_unmanaged` + `sysproxy_enabled=true`, системный прокси не меняется | ✅ 2026-12-26, v0.3.3-dev: `TestStatus_InactiveSessionWithEnabledSysproxy`, `TestStatus_DeadSessionDoesNotModifySysproxy`, `TestStatus_ActiveSessionWithDisabledSysproxy`, `TestStatus_ReconnectingWithEnabledSysproxy` |
+| MR13 | `https`-апстрим через живое плечо `gostpx-arm` (`gostpx test`, изолированный `GOSTPX_CONFIG_DIR`, креды из `DEV/key.txt` не печатались) | успех | ✅ 2026-12-26, v0.3.3-dev: `✓ Прокси доступен: ru-cdn.orangerd.ru:2083 (1139 ms)`; неверный пароль → `отказ в авторизации ... HTTP 407` |
+
+Замеры серверной части (read-only, 2026-12-26): на `nslop` `gostpx-arm.service`
+`ActiveState=active`, `ExecMainPID=1127808`, `ss -tlnp` — `*:18443` (`gost`);
+`/etc/gost/arm.yaml` совпадает с `aiqu/ops/gost/arm.yaml` (20/20 строк), юнит совпадает с
+`ops/gost/gostpx-arm.service` (кроме ведущей пустой строки после вырезания provenance — так
+ставит `install-node.sh`). Дрейфа нет, переустановка не требовалась.
 
 Куда подключается процесс — аналог блока Windows:
 

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -321,16 +323,13 @@ var modeCmd = &cobra.Command{
 		switch targetMode {
 		case config.ModeTun:
 			fmt.Println("⚠ Режим 'tun' требует системного демона (Phase 3). В Phase 1 доступен режим 'sysproxy'.")
-			st.Mode = config.ModeTun
-			_ = state.Save(statePath, st)
+			_ = state.Update(statePath, func(s *state.State) { s.Mode = config.ModeTun })
 		case config.ModeSysproxy:
-			st.Mode = config.ModeSysproxy
-			_ = state.Save(statePath, st)
+			_ = state.Update(statePath, func(s *state.State) { s.Mode = config.ModeSysproxy })
 			fmt.Println("Режим переключен на sysproxy")
 		case config.ModeOff:
 			_ = offCmd.RunE(cmd, nil)
-			st.Mode = config.ModeOff
-			_ = state.Save(statePath, st)
+			_ = state.Update(statePath, func(s *state.State) { s.Mode = config.ModeOff })
 			fmt.Println("Режим переключен на off")
 		default:
 			return newCLIError(ExitGeneralError, fmt.Errorf("неизвестный режим %q (допустимы: tun, sysproxy, off)", targetMode))
@@ -366,50 +365,76 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		st = state.DefaultState()
 	}
 
-	isAlive := st.PID > 0 && session.IsPIDAlive(st.PID)
+	ownerLiveness := session.RecordOwnerLiveness(st)
+	isAlive := ownerLiveness != session.OwnerDead
 
-	// Check if PID is still alive; if crashed, recover state
-	if st.ActiveSession && !isAlive {
-		var httpListen, socksListen string
-		if st.HTTPListen != "" {
-			httpListen = st.HTTPListen
-		} else if cfg != nil {
-			httpListen = cfg.Sysproxy.HTTPListen
+	needsStateRepair := func(s *state.State) bool {
+		if session.RecordOwnerLiveness(s) != session.OwnerDead {
+			return false // alive or identity unknown: never repair
 		}
-		if st.SOCKSListen != "" {
-			socksListen = st.SOCKSListen
-		} else if cfg != nil {
-			socksListen = cfg.Sysproxy.SOCKSListen
+		return s.ActiveSession || s.Reconnecting || s.NetworkDown
+	}
+
+	// Check if PID is still alive; if crashed, repair state.json only.
+	// status is read-only for the system proxy: removing a live proxy is either
+	// the dying session's job or an explicit recovery, never a display command.
+	// The repair takes the same inter-process lock as Start/StopActiveSession and
+	// re-checks ownership after reloading state under the lock.
+	if needsStateRepair(st) {
+		unlockState, lockErr := state.Lock(statePath)
+		if lockErr != nil {
+			return newCLIError(ExitGeneralError, fmt.Errorf("блокировка состояния: %w", lockErr))
 		}
-		if unsetErr := sysproxy.Unset(st.SysproxySnapshot, httpListen, socksListen); unsetErr != nil {
-			st.LastDisconnectReason = fmt.Sprintf("процесс завершился аварийно (ошибка снятия прокси: %v)", unsetErr)
-			_ = state.Save(statePath, st)
-			return newCLIError(ExitGeneralError, fmt.Errorf("процесс PID %d завершился аварийно, не удалось снять системный прокси: %w", st.PID, unsetErr))
+		reloaded, loadErr := state.Load(statePath)
+		if loadErr != nil {
+			// Cannot see the current owner under the lock: do not overwrite anything.
+			unlockState()
+			return newCLIError(ExitGeneralError, fmt.Errorf("перечитывание состояния: %w", loadErr))
 		}
-		st.ActiveSession = false
-		st.PID = 0
-		st.LastDisconnectReason = "процесс завершился аварийно, прокси сброшен"
-		st.SysproxySnapshot = nil
-		st.Reconnecting = false
-		st.NetworkDown = false
-		st.ReconnectAttempt = 0
-		st.NextReconnect = time.Time{}
-		if err := state.Save(statePath, st); err != nil {
-			return newCLIError(ExitGeneralError, fmt.Errorf("сохранение состояния: %w", err))
+		st = reloaded
+		ownerLiveness = session.RecordOwnerLiveness(st)
+		isAlive = ownerLiveness != session.OwnerDead
+		if st.ActiveSession && ownerLiveness == session.OwnerDead {
+			st.ActiveSession = false
+			st.PID = 0
+			st.PIDIdentity = ""
+			st.SessionID = ""
+			st.LastDisconnectReason = "процесс завершился аварийно"
+			st.Reconnecting = false
+			st.NetworkDown = false
+			st.ReconnectAttempt = 0
+			st.NextReconnect = time.Time{}
+			// Keep HTTPListen/SOCKSListen: explicit recovery (RecoverDanglingProxy /
+			// StopActiveSession) needs the bound addresses to match the stale proxy.
+			if err := state.Save(statePath, st); err != nil {
+				unlockState()
+				return newCLIError(ExitGeneralError, fmt.Errorf("сохранение состояния: %w", err))
+			}
+		} else if (st.Reconnecting || st.NetworkDown) && ownerLiveness == session.OwnerDead {
+			st.Reconnecting = false
+			st.NetworkDown = false
+			st.ReconnectAttempt = 0
+			st.NextReconnect = time.Time{}
+			st.SessionID = ""
+			st.PID = 0
+			st.PIDIdentity = ""
+			if st.LastDisconnectReason == "" {
+				st.LastDisconnectReason = "процесс завершился"
+			}
+			if err := state.Save(statePath, st); err != nil {
+				unlockState()
+				return newCLIError(ExitGeneralError, fmt.Errorf("сохранение состояния: %w", err))
+			}
 		}
-	} else if (st.Reconnecting || st.NetworkDown) && !isAlive {
-		st.Reconnecting = false
-		st.NetworkDown = false
-		st.ReconnectAttempt = 0
-		st.NextReconnect = time.Time{}
-		st.PID = 0
-		if st.LastDisconnectReason == "" {
-			st.LastDisconnectReason = "процесс завершился"
-		}
-		_ = state.Save(statePath, st)
+		unlockState()
 	}
 
 	active := st.ActiveSession && isAlive
+
+	var sysCur *sysproxy.Status
+	if cur, err := sysproxy.Current(); err == nil {
+		sysCur = cur
+	}
 
 	// Optional external IP check
 	var externalIP string
@@ -423,7 +448,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	if jsonOutput {
-		return printJSONStatus(active, cfg, st, externalIP, externalCountry)
+		return printJSONStatusWithSysproxy(active, cfg, st, externalIP, externalCountry, sysCur)
 	}
 
 	rttStr := ""
@@ -436,14 +461,60 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	printTextStatus(active, cfg, st, externalIP, externalCountry, rttStr)
+	printTextStatusWithSysproxy(active, cfg, st, externalIP, externalCountry, rttStr, sysCur)
 	return nil
 }
 
 func printTextStatus(active bool, cfg *config.Config, st *state.State, externalIP, externalCountry, rttStr string) {
-	isAlive := st.PID > 0 && session.IsPIDAlive(st.PID)
+	printTextStatusWithSysproxy(active, cfg, st, externalIP, externalCountry, rttStr, nil)
+}
+
+func formatSysproxyAddr(cur *sysproxy.Status) string {
+	if cur == nil || !cur.Enabled {
+		return ""
+	}
+	if cur.HTTPHost != "" && cur.HTTPPort != 0 {
+		return fmt.Sprintf("%s:%d", cur.HTTPHost, cur.HTTPPort)
+	}
+	if cur.SOCKSHost != "" && cur.SOCKSPort != 0 {
+		return fmt.Sprintf("%s:%d", cur.SOCKSHost, cur.SOCKSPort)
+	}
+	return ""
+}
+
+func listenAddrMatchesHostPort(listenAddr, host string, port int) bool {
+	if listenAddr == "" || host == "" || port == 0 {
+		return false
+	}
+	h, p, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return false
+	}
+	pp, err := strconv.Atoi(p)
+	if err != nil || pp != port {
+		return false
+	}
+	if h == host {
+		return true
+	}
+	if h == "0.0.0.0" && (host == "127.0.0.1" || host == "localhost") {
+		return true
+	}
+	if h == "127.0.0.1" && (host == "localhost" || host == "127.0.0.1") {
+		return true
+	}
+	return false
+}
+
+// printTextStatusWithSysproxy renders the status using the actual system proxy
+// state (nil means "not queried"; legacy callers keep the previous output).
+func printTextStatusWithSysproxy(active bool, cfg *config.Config, st *state.State, externalIP, externalCountry, rttStr string, sys *sysproxy.Status) {
+	isAlive := session.RecordOwnerLiveness(st) != session.OwnerDead
 	isReconnecting := st.Reconnecting && isAlive
 	isNetworkDown := st.NetworkDown && isAlive
+	sysKnown := sys != nil
+	sysOn := sys != nil && sys.Enabled
+	sysAddr := formatSysproxyAddr(sys)
 
 	if active && isAlive {
 		fmt.Printf("● подключено      %s  %s:%d   режим: %s%s\n",
@@ -453,6 +524,13 @@ func printTextStatus(active bool, cfg *config.Config, st *state.State, externalI
 		}
 		for _, line := range session.SysproxyCoverageLines() {
 			fmt.Println(line)
+		}
+		if sysKnown {
+			if !sysOn {
+				fmt.Println("  ⚠ системный прокси выключен в системных настройках — приложения ходят напрямую")
+			} else if st.HTTPListen != "" && !listenAddrMatchesHostPort(st.HTTPListen, sys.HTTPHost, sys.HTTPPort) {
+				fmt.Printf("  ⚠ системный прокси указывает на %s, а сессия слушает %s\n", sysAddr, st.HTTPListen)
+			}
 		}
 		if externalIP != "" {
 			if externalCountry != "" {
@@ -479,10 +557,26 @@ func printTextStatus(active bool, cfg *config.Config, st *state.State, externalI
 		if isNetworkDown {
 			fmt.Println("  Сеть: нет локального подключения (ожидание)")
 		}
-		fmt.Println("  ⚠ весь трафик идёт мимо прокси, с реальным IP")
+		if sysKnown && sysOn {
+			fmt.Printf("  ⚠ системный прокси ещё включён: %s\n", sysAddr)
+		} else {
+			fmt.Println("  ⚠ весь трафик идёт мимо прокси, с реальным IP")
+		}
 	} else {
 		if isNetworkDown {
 			fmt.Println("  Сеть: нет локального подключения (ожидание)")
+		}
+		if sysKnown && sysOn {
+			fmt.Printf("● системный прокси включён: %s", sysAddr)
+			if sys.Service != "" {
+				fmt.Printf(" (%s)", sys.Service)
+			}
+			fmt.Println()
+			fmt.Println("  активной сессии gostpx нет — системный прокси управляется отдельно от state.json")
+			if st.LastDisconnectReason != "" && st.LastDisconnectReason != "stopped" && st.LastDisconnectReason != "user disabled" {
+				fmt.Printf("  причина: %s\n", st.LastDisconnectReason)
+			}
+			return
 		}
 		if st.LastDisconnectReason != "" && st.LastDisconnectReason != "stopped" && st.LastDisconnectReason != "user disabled" {
 			fmt.Printf("○ прямое подключение        причина: %s\n", st.LastDisconnectReason)
@@ -508,6 +602,8 @@ type statusJSON struct {
 	Reconnecting     bool           `json:"reconnecting"`
 	ReconnectAttempt int            `json:"reconnect_attempt,omitempty"`
 	NextReconnect    string         `json:"next_reconnect,omitempty"`
+	SysproxyEnabled  *bool          `json:"sysproxy_enabled,omitempty"`
+	SysproxyAddr     string         `json:"sysproxy_addr,omitempty"`
 }
 
 type statusCoverage struct {
@@ -518,14 +614,25 @@ type statusCoverage struct {
 }
 
 func printJSONStatus(active bool, cfg *config.Config, st *state.State, extIP, extCountry string) error {
-	isAlive := st.PID > 0 && session.IsPIDAlive(st.PID)
+	return printJSONStatusWithSysproxy(active, cfg, st, extIP, extCountry, nil)
+}
+
+func printJSONStatusWithSysproxy(active bool, cfg *config.Config, st *state.State, extIP, extCountry string, sys *sysproxy.Status) error {
+	isAlive := session.RecordOwnerLiveness(st) != session.OwnerDead
 	isReconnecting := st.Reconnecting && isAlive
 	isNetworkDown := st.NetworkDown && isAlive
+	sysKnown := sys != nil
+	sysOn := sys != nil && sys.Enabled
 
 	sj := statusJSON{
 		Mode:         st.Mode,
 		NetworkDown:  isNetworkDown,
 		Reconnecting: isReconnecting,
+	}
+	if sysKnown {
+		enabled := sysOn
+		sj.SysproxyEnabled = &enabled
+		sj.SysproxyAddr = formatSysproxyAddr(sys)
 	}
 	if isReconnecting {
 		sj.ReconnectAttempt = st.ReconnectAttempt
@@ -549,6 +656,12 @@ func printJSONStatus(active bool, cfg *config.Config, st *state.State, extIP, ex
 			Console: false,
 		}
 		sj.Warnings = []string{"console_direct", "udp_quic_direct", "doh_not_applicable"}
+		if sysKnown && !sysOn {
+			sj.Warnings = append(sj.Warnings, "sysproxy_disabled")
+		}
+		if sysKnown && sysOn && st.HTTPListen != "" && !listenAddrMatchesHostPort(st.HTTPListen, sys.HTTPHost, sys.HTTPPort) {
+			sj.Warnings = append(sj.Warnings, "sysproxy_mismatch")
+		}
 	} else if isReconnecting {
 		sj.State = "reconnecting"
 		sj.Reason = st.LastDisconnectReason
@@ -558,17 +671,33 @@ func printJSONStatus(active bool, cfg *config.Config, st *state.State, extIP, ex
 			DNS:     "direct",
 			Console: false,
 		}
-		sj.Warnings = []string{"all_traffic_direct"}
-	} else {
-		sj.State = "disconnected"
-		sj.Reason = st.LastDisconnectReason
-		sj.Coverage = statusCoverage{
-			IPv4:    false,
-			IPv6:    false,
-			DNS:     "direct",
-			Console: false,
+		if sysKnown && sysOn {
+			sj.Warnings = []string{"sysproxy_still_enabled"}
+		} else {
+			sj.Warnings = []string{"all_traffic_direct"}
 		}
-		sj.Warnings = []string{"all_traffic_direct"}
+	} else {
+		if sysKnown && sysOn {
+			sj.State = "sysproxy_unmanaged"
+			sj.Reason = st.LastDisconnectReason
+			sj.Coverage = statusCoverage{
+				IPv4:    false,
+				IPv6:    false,
+				DNS:     "system",
+				Console: false,
+			}
+			sj.Warnings = []string{"sysproxy_enabled_without_session"}
+		} else {
+			sj.State = "disconnected"
+			sj.Reason = st.LastDisconnectReason
+			sj.Coverage = statusCoverage{
+				IPv4:    false,
+				IPv6:    false,
+				DNS:     "direct",
+				Console: false,
+			}
+			sj.Warnings = []string{"all_traffic_direct"}
+		}
 	}
 
 	data, err := json.MarshalIndent(sj, "", "  ")

@@ -57,7 +57,7 @@ autoconnect = true    # подключаться сразу при запуск�
 # ── Прокси-сервер ─────────────────────────────────────────
 
 [proxy]
-type   = "socks5"              # socks5 | http | ssh
+type   = "socks5"              # socks5 | http | https | ssh
 host   = "proxy.example.net"
 port   = 8000
 user   = "username"
@@ -158,8 +158,9 @@ gostpx set socks5://user:pass@proxy.example.net:8000
 
 Пароль уезжает в `credentials.toml`, в `config.toml` — только
 тип, хост, порт и пользователь.
-Поддерживаются `socks5://`, `http://` и `ssh://` — три протокола
-([ADR-010](DECISIONS.md#adr-010)).
+Поддерживаются `socks5://`, `http://`, `https://` и `ssh://` — четыре протокола
+([ADR-010](DECISIONS.md#adr-010), [ADR-028](DECISIONS.md#adr-028)). Для `https://` порт по
+умолчанию 443, TLS проверяется строго (системные корни; `InsecureSkipVerify` нет).
 
 Для `ssh://` ключ хоста должен быть в `~/.ssh/known_hosts`: проверка ключа
 обязательна. Если сервера там нет, подключись к нему обычным `ssh` один раз —
