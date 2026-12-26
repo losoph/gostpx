@@ -188,6 +188,13 @@ Chrome/Edge да, WinHTTP и часть .NET нет, SOCKS5 системно н�
 - [x] Исправлен `.github/workflows/release.yml`: `cache: false` у `setup-go` в
       windows/macos, `retention-days: 3` у `upload-artifact`; кэши и старые
       артефакты/прогоны очищены; тег `v0.3.5` (тот же код + CI-фикс)
+- [x] Публичный релиз `v0.3.5` опубликован: workflow `51970563150` — `success`
+      (все 7 работ), 8 ассетов, `SHA256SUMS` проверены (macOS zip + 4 exe — OK),
+      бинарь `gostpx version v0.3.5`; публичный `v0.3.3` (`51963696827`) — `success`.
+      Приватный `release.yml` падает только на `upload-artifact`
+      (`Artifact storage quota has been hit`) при 0 артефактов/кэшей в репо и 92 МБ
+      по аккаунту — ограничение/баг GitHub для private-репо, не код; сборка/тесты/
+      смоук в приватном прогоне проходят.
 
 ## Патч v0.3.3 — надёжный `off`/`status`/снимок, быстрый триггер сети, тип `https`
 
