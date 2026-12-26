@@ -20,6 +20,7 @@ import (
 	"github.com/losoph/gostpx/internal/session"
 	"github.com/losoph/gostpx/internal/state"
 	"github.com/losoph/gostpx/internal/sysproxy"
+	"github.com/losoph/gostpx/internal/trayui"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/cobra"
 )
@@ -244,22 +245,22 @@ func HandleOnEvent(evt session.Event, phase session.Phase, now time.Time) (OnEve
 	switch evt.Type {
 	case session.EventDisconnected:
 		if phase == session.PhaseReconnecting {
-			return OnActionContinue, fmt.Sprintf("○ обрыв: %s — переподключение…", evt.Reason)
+			return OnActionContinue, fmt.Sprintf("%s обрыв: %s — переподключение…", trayui.IndicatorError.Symbol(), evt.Reason)
 		}
 		if phase == session.PhaseNetworkDown {
-			return OnActionContinue, "🟡 нет сети…"
+			return OnActionContinue, trayui.IndicatorNoNetwork.Symbol() + " нет сети…"
 		}
-		msg := fmt.Sprintf("\n○ прямое подключение        причина: %s\n  ⚠ весь трафик идёт мимо прокси, с реальным IP", evt.Reason)
+		msg := fmt.Sprintf("\n%s прямое подключение        причина: %s\n  ⚠ весь трафик идёт мимо прокси, с реальным IP", trayui.IndicatorError.Symbol(), evt.Reason)
 		return OnActionExit, msg
 
 	case session.EventNetworkDown:
-		return OnActionContinue, "🟡 нет сети…"
+		return OnActionContinue, trayui.IndicatorNoNetwork.Symbol() + " нет сети…"
 
 	case session.EventNetworkUp:
-		return OnActionContinue, fmt.Sprintf("● восстановлено %s", now.Format("15:04:05"))
+		return OnActionContinue, fmt.Sprintf("%s восстановлено %s", trayui.IndicatorConnected.Symbol(), now.Format("15:04:05"))
 
 	case session.EventReconnected:
-		return OnActionContinue, fmt.Sprintf("● восстановлено %s", now.Format("15:04:05"))
+		return OnActionContinue, fmt.Sprintf("%s восстановлено %s", trayui.IndicatorConnected.Symbol(), now.Format("15:04:05"))
 
 	default:
 		return OnActionContinue, ""
@@ -517,8 +518,12 @@ func printTextStatusWithSysproxy(active bool, cfg *config.Config, st *state.Stat
 	sysAddr := formatSysproxyAddr(sys)
 
 	if active && isAlive {
-		fmt.Printf("● подключено      %s  %s:%d   режим: %s%s\n",
-			cfg.Proxy.Type, cfg.Proxy.Host, cfg.Proxy.Port, st.Mode, rttStr)
+		connSymbol := trayui.IndicatorConnected.Symbol()
+		if isNetworkDown {
+			connSymbol = trayui.IndicatorNoNetwork.Symbol()
+		}
+		fmt.Printf("%s подключено      %s  %s:%d   режим: %s%s\n",
+			connSymbol, cfg.Proxy.Type, cfg.Proxy.Host, cfg.Proxy.Port, st.Mode, rttStr)
 		if isNetworkDown {
 			fmt.Println("  Сеть: нет локального подключения (ожидание)")
 		}
@@ -552,8 +557,8 @@ func printTextStatusWithSysproxy(active bool, cfg *config.Config, st *state.Stat
 		if reason == "" {
 			reason = "неизвестно"
 		}
-		fmt.Printf("Переподключение: попытка %d, следующая через %d с (причина: %s)\n",
-			st.ReconnectAttempt, secs, reason)
+		fmt.Printf("%s Переподключение: попытка %d, следующая через %d с (причина: %s)\n",
+			trayui.IndicatorError.Symbol(), st.ReconnectAttempt, secs, reason)
 		if isNetworkDown {
 			fmt.Println("  Сеть: нет локального подключения (ожидание)")
 		}
@@ -567,7 +572,7 @@ func printTextStatusWithSysproxy(active bool, cfg *config.Config, st *state.Stat
 			fmt.Println("  Сеть: нет локального подключения (ожидание)")
 		}
 		if sysKnown && sysOn {
-			fmt.Printf("● системный прокси включён: %s", sysAddr)
+			fmt.Printf("%s системный прокси включён: %s", trayui.IndicatorConnected.Symbol(), sysAddr)
 			if sys.Service != "" {
 				fmt.Printf(" (%s)", sys.Service)
 			}
@@ -578,10 +583,10 @@ func printTextStatusWithSysproxy(active bool, cfg *config.Config, st *state.Stat
 			}
 			return
 		}
-		if st.LastDisconnectReason != "" && st.LastDisconnectReason != "stopped" && st.LastDisconnectReason != "user disabled" {
-			fmt.Printf("○ прямое подключение        причина: %s\n", st.LastDisconnectReason)
+		if st.LastDisconnectReason != "" && st.LastDisconnectReason != "stopped" && st.LastDisconnectReason != "user disabled" && st.LastDisconnectReason != "quit" && st.LastDisconnectReason != "shutdown" && st.LastDisconnectReason != "signal" {
+			fmt.Printf("%s прямое подключение        причина: %s\n", trayui.IndicatorError.Symbol(), st.LastDisconnectReason)
 		} else {
-			fmt.Println("○ прямое подключение")
+			fmt.Printf("%s прямое подключение\n", trayui.IndicatorDisabled.Symbol())
 		}
 		fmt.Println("  ⚠ весь трафик идёт мимо прокси, с реальным IP")
 	}
@@ -602,6 +607,7 @@ type statusJSON struct {
 	Reconnecting     bool           `json:"reconnecting"`
 	ReconnectAttempt int            `json:"reconnect_attempt,omitempty"`
 	NextReconnect    string         `json:"next_reconnect,omitempty"`
+	Indicator        string         `json:"indicator"`
 	SysproxyEnabled  *bool          `json:"sysproxy_enabled,omitempty"`
 	SysproxyAddr     string         `json:"sysproxy_addr,omitempty"`
 }
@@ -629,6 +635,12 @@ func printJSONStatusWithSysproxy(active bool, cfg *config.Config, st *state.Stat
 		NetworkDown:  isNetworkDown,
 		Reconnecting: isReconnecting,
 	}
+	sj.Indicator = trayui.Classify(trayui.Snapshot{
+		NetworkDown:      isNetworkDown,
+		Reconnecting:     isReconnecting,
+		Active:           (active && isAlive) || (sysKnown && sysOn),
+		DisconnectReason: st.LastDisconnectReason,
+	}).Name()
 	if sysKnown {
 		enabled := sysOn
 		sj.SysproxyEnabled = &enabled

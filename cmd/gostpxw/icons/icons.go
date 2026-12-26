@@ -16,3 +16,6 @@ var IconError []byte
 
 //go:embed connecting.ico
 var IconConnecting []byte
+
+//go:embed no_network.ico
+var IconNoNetwork []byte

@@ -30,7 +30,7 @@ func TestHandleOnEvent(t *testing.T) {
 			},
 			phase:        session.PhaseReconnecting,
 			wantAction:   OnActionContinue,
-			wantContains: "○ обрыв: upstream connection dropped — переподключение…",
+			wantContains: "🔴 обрыв: upstream connection dropped — переподключение…",
 		},
 		{
 			name: "EventDisconnected with PhaseNetworkDown continues and prints reconnecting",
@@ -40,7 +40,7 @@ func TestHandleOnEvent(t *testing.T) {
 			},
 			phase:        session.PhaseNetworkDown,
 			wantAction:   OnActionContinue,
-			wantContains: "🟡 нет сети…",
+			wantContains: "🟠! нет сети…",
 		},
 		{
 			name: "EventDisconnected with PhaseOff exits and prints direct connection",
@@ -50,7 +50,7 @@ func TestHandleOnEvent(t *testing.T) {
 			},
 			phase:        session.PhaseOff,
 			wantAction:   OnActionExit,
-			wantContains: "○ прямое подключение        причина: stopped by user",
+			wantContains: "🔴 прямое подключение        причина: stopped by user",
 		},
 		{
 			name: "EventReconnected continues and prints restored time",
@@ -60,7 +60,7 @@ func TestHandleOnEvent(t *testing.T) {
 			},
 			phase:        session.PhaseConnected,
 			wantAction:   OnActionContinue,
-			wantContains: "● восстановлено 15:04:05",
+			wantContains: "🟢 восстановлено 15:04:05",
 		},
 		{
 			name: "EventNetworkDown continues and prints no network",
@@ -70,7 +70,7 @@ func TestHandleOnEvent(t *testing.T) {
 			},
 			phase:        session.PhaseNetworkDown,
 			wantAction:   OnActionContinue,
-			wantContains: "🟡 нет сети…",
+			wantContains: "🟠! нет сети…",
 		},
 		{
 			name: "EventNetworkUp continues and prints restored",
@@ -80,7 +80,7 @@ func TestHandleOnEvent(t *testing.T) {
 			},
 			phase:        session.PhaseConnected,
 			wantAction:   OnActionContinue,
-			wantContains: "● восстановлено 15:04:05",
+			wantContains: "🟢 восстановлено 15:04:05",
 		},
 		{
 			name: "EventConnected continues",
@@ -125,13 +125,13 @@ func TestCLI_Status_DeadPID(t *testing.T) {
 	st.NextReconnect = time.Now().Add(25 * time.Second)
 	st.LastDisconnectReason = "remote host unreachable"
 
-	// 1. Text status should print "○ прямое подключение", not "Переподключение" or "нет сети"
+	// 1. Text status with a non-terminal disconnect reason shows the red error indicator.
 	out := captureStdout(func() {
 		printTextStatus(false, cfg, st, "", "", "")
 	})
 
-	if !strings.Contains(out, "○ прямое подключение") {
-		t.Errorf("expected text status to contain '○ прямое подключение', got:\n%s", out)
+	if !strings.Contains(out, "🔴 прямое подключение") {
+		t.Errorf("expected text status to contain '🔴 прямое подключение', got:\n%s", out)
 	}
 	if strings.Contains(out, "Переподключение:") {
 		t.Errorf("expected text status NOT to contain 'Переподключение:', got:\n%s", out)

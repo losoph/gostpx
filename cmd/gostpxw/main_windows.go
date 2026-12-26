@@ -23,6 +23,7 @@ import (
 	"github.com/losoph/gostpx/internal/settings"
 	"github.com/losoph/gostpx/internal/state"
 	"github.com/losoph/gostpx/internal/sysproxy"
+	"github.com/losoph/gostpx/internal/trayui"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 )
@@ -421,6 +422,14 @@ func main() {
 			isCLINetworkDown := !isLocalActive && isAlive && st != nil && st.NetworkDown && st.PID != os.Getpid()
 			restartHidden := !(isLocalActive && sess.RestartPending())
 			phase := sess.Phase()
+			indicator := trayui.Classify(trayui.Snapshot{
+				Connecting:       connecting,
+				NetworkDown:      phase == session.PhaseNetworkDown || (isLocalActive && st != nil && st.NetworkDown) || isCLINetworkDown,
+				Reconnecting:     phase == session.PhaseReconnecting || isCLIReconnecting,
+				Active:           isLocalActive || isCLIActive,
+				Error:            errStr,
+				DisconnectReason: discReason,
+			})
 
 			var (
 				trayIcon          []byte
@@ -437,14 +446,12 @@ func main() {
 			reconnectedHidden = true
 
 			if connecting {
-				trayIcon = trayIcons.IconConnecting
 				trayTooltip = "gostpx: подключение…"
 				statusLabel = "Статус: подключение…"
 				toggleLabel = "Подключение…"
 				toggleEnabled = false
 				rttHidden = true
 			} else if phase == session.PhaseNetworkDown || (isLocalActive && st != nil && st.NetworkDown) || isCLINetworkDown {
-				trayIcon = trayIcons.IconConnecting
 				trayTooltip = "gostpx: нет сети (ожидание подключения)"
 				statusLabel = "Статус: нет сети (ожидание подключения)"
 				toggleLabel = "Выключить системный прокси"
@@ -467,14 +474,12 @@ func main() {
 				if reason == "" {
 					reason = "прокси не отвечает"
 				}
-				trayIcon = trayIcons.IconBroken
 				trayTooltip = fmt.Sprintf("gostpx: переподключение (%d)", attempt)
 				statusLabel = fmt.Sprintf("Следующая попытка через %d с · %s", secs, reason)
 				toggleLabel = "Отменить переподключение"
 				toggleEnabled = true
 				rttHidden = true
 			} else if isLocalActive {
-				trayIcon = trayIcons.IconOn
 				service := "WinINET"
 				if cur, err := sysproxy.Current(); err == nil && cur != nil && cur.Service != "" {
 					service = cur.Service
@@ -498,7 +503,6 @@ func main() {
 					reconnectedLabel = fmt.Sprintf("Восстановлено в %s", recAt)
 				}
 			} else if isCLIActive {
-				trayIcon = trayIcons.IconOn
 				statusLabel = fmt.Sprintf("Сессия запущена из CLI (PID %d)", st.PID)
 				trayTooltip = fmt.Sprintf("gostpx: сессия из CLI (PID %d)", st.PID)
 				toggleLabel = "Остановить сессию CLI"
@@ -519,21 +523,35 @@ func main() {
 				}()
 			} else {
 				if errStr != "" {
-					trayIcon = trayIcons.IconError
 					statusLabel = fmt.Sprintf("Ошибка: %s", errStr)
 					trayTooltip = fmt.Sprintf("gostpx: ошибка (%s)", errStr)
 				} else if discReason != "" && discReason != "user disabled" && discReason != "stopped" && discReason != "quit" {
-					trayIcon = trayIcons.IconBroken
 					statusLabel = fmt.Sprintf("Прямое подключение (%s)", discReason)
 					trayTooltip = fmt.Sprintf("gostpx: оборвано (%s)", discReason)
 				} else {
-					trayIcon = trayIcons.IconOff
-					statusLabel = "Прямое подключение"
-					trayTooltip = "gostpx: прямое подключение"
+					statusLabel = "Статус: прокси отключён"
+					trayTooltip = "gostpx: прокси отключён"
 				}
 				toggleLabel = "Включить системный прокси"
 				toggleEnabled = true
 				rttHidden = true
+			}
+
+			switch indicator {
+			case trayui.IndicatorConnecting:
+				trayIcon = trayIcons.IconConnecting
+			case trayui.IndicatorNoNetwork:
+				trayIcon = trayIcons.IconNoNetwork
+			case trayui.IndicatorConnected:
+				trayIcon = trayIcons.IconOn
+			case trayui.IndicatorError:
+				if phase == session.PhaseReconnecting || isCLIReconnecting || (discReason != "" && discReason != "user disabled" && discReason != "stopped" && discReason != "quit") {
+					trayIcon = trayIcons.IconBroken
+				} else {
+					trayIcon = trayIcons.IconError
+				}
+			default:
+				trayIcon = trayIcons.IconOff
 			}
 
 			currentTrayTooltipMu.Lock()
