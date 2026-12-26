@@ -180,7 +180,14 @@ Chrome/Edge да, WinHTTP и часть .NET нет, SOCKS5 системно н�
       `off.ico` серая; выбор иконки по классификатору
 - [x] CLI: символы в `gostpx status` и `gostpx on`; поле `indicator` в `status --json`;
       обновлены CLI.md, LIMITATIONS.md, release-notes
-- [ ] Ворота, смоук, сборка; коммит и тег `v0.3.4` (после решения по CI-квоте artifacts)
+- [x] Ворота, `-race` (13 пакетов), смоук 5/5 + окно настроек, сборки darwin/windows,
+      `strings` — зелено; ревью Claude Sonnet 5.5: `NO BLOCKERS`, `тег можно`
+- [x] Коммит `6a393fb`, теги `v0.3.4` (приватный/публичный); релиз `v0.3.4` не
+      опубликован из-за квоты GitHub Actions artifacts (в workflow `windows`/`macos`
+      кэш `setup-go` занимал ~550 МБ до upload)
+- [x] Исправлен `.github/workflows/release.yml`: `cache: false` у `setup-go` в
+      windows/macos, `retention-days: 3` у `upload-artifact`; кэши и старые
+      артефакты/прогоны очищены; тег `v0.3.5` (тот же код + CI-фикс)
 
 ## Патч v0.3.3 — надёжный `off`/`status`/снимок, быстрый триггер сети, тип `https`
 
