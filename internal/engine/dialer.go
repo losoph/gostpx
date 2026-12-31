@@ -21,6 +21,7 @@ import (
 
 	"github.com/losoph/gostpx/internal/config"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
@@ -91,6 +92,7 @@ type DirectDialer struct {
 	proxyHost      string
 	user           string
 	password       string
+	keyFile        string
 	timeout        time.Duration
 	knownHostsFile string // optional override for tests; defaults to ~/.ssh/known_hosts
 	// RootCAs overrides the system trust store for https upstreams (nil = system roots).
@@ -118,6 +120,7 @@ func NewDirectDialer(cfg config.ProxyConfig, plainSecret string) (*DirectDialer,
 		proxyHost: cfg.Host,
 		user:      cfg.User,
 		password:  plainSecret,
+		keyFile:   strings.TrimSpace(cfg.KeyFile),
 		timeout:   10 * time.Second,
 	}, nil
 }
@@ -303,14 +306,76 @@ func (d *DirectDialer) resetSSHClient(c *ssh.Client) {
 	}
 }
 
-func (d *DirectDialer) getKnownHostsCallback() (ssh.HostKeyCallback, error) {
-	khPath := d.knownHostsFile
-	if khPath == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, fmt.Errorf("ошибка определения домашней директории для known_hosts: %w", err)
+func (d *DirectDialer) knownHostsPath() (string, error) {
+	if d.knownHostsFile != "" {
+		return d.knownHostsFile, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("ошибка определения домашней директории для known_hosts: %w", err)
+	}
+	return filepath.Join(home, ".ssh", "known_hosts"), nil
+}
+
+// knownHostKeyAlgorithms inspects known_hosts for algorithms already pinned for
+// addr so the SSH handshake negotiates a key type that matches known_hosts
+// (matching OpenSSH client behavior when a server offers e.g. both ECDSA and ED25519).
+// Verification itself remains strictly enforced by knownhosts.New.
+func knownHostKeyAlgorithms(khPath, addr string) []string {
+	data, err := os.ReadFile(khPath)
+	if err != nil {
+		return nil
+	}
+	target := knownhosts.Normalize(addr)
+	seen := make(map[string]bool)
+	var algos []string
+	addAlgo := func(a string) {
+		if a != "" && !seen[a] {
+			seen[a] = true
+			algos = append(algos, a)
 		}
-		khPath = filepath.Join(home, ".ssh", "known_hosts")
+	}
+
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		marker, hosts, pubKey, _, _, err := ssh.ParseKnownHosts([]byte(trimmed))
+		if err != nil || pubKey == nil {
+			continue
+		}
+		if marker == "revoked" {
+			continue
+		}
+		matched := false
+		for _, h := range hosts {
+			if h == target || knownhosts.Normalize(h) == target {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if marker == "cert-authority" {
+			return nil
+		}
+		if pubKey.Type() == ssh.KeyAlgoRSA {
+			addAlgo(ssh.KeyAlgoRSASHA512)
+			addAlgo(ssh.KeyAlgoRSASHA256)
+			addAlgo(ssh.KeyAlgoRSA)
+		} else {
+			addAlgo(pubKey.Type())
+		}
+	}
+	return algos
+}
+
+func (d *DirectDialer) getKnownHostsCallback() (ssh.HostKeyCallback, error) {
+	khPath, err := d.knownHostsPath()
+	if err != nil {
+		return nil, err
 	}
 
 	khCallback, err := knownhosts.New(khPath)
@@ -336,19 +401,133 @@ func (d *DirectDialer) getKnownHostsCallback() (ssh.HostKeyCallback, error) {
 	}, nil
 }
 
+func expandHomePath(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("определение домашней директории: %w", err)
+		}
+		if p == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, p[2:]), nil
+	}
+	return p, nil
+}
+
+func loadSSHKeySigner(path, passphrase string) (ssh.Signer, error) {
+	keyBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("чтение SSH-ключа %s: %w", path, err)
+	}
+	signer, err := ssh.ParsePrivateKey(keyBytes)
+	if err != nil {
+		var missing *ssh.PassphraseMissingError
+		if errors.As(err, &missing) {
+			if passphrase == "" {
+				return nil, fmt.Errorf("SSH-ключ %s зашифрован: задайте пароль-фразу в credentials.toml или используйте ssh-agent", path)
+			}
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(passphrase))
+			if err != nil {
+				return nil, fmt.Errorf("не удалось расшифровать SSH-ключ %s: %w", path, SanitizeError(err, passphrase))
+			}
+			return signer, nil
+		}
+		return nil, fmt.Errorf("разбор SSH-ключа %s: %w", path, SanitizeError(err, passphrase))
+	}
+	return signer, nil
+}
+
+func (d *DirectDialer) sshAuthMethods() ([]ssh.AuthMethod, func(), error) {
+	var methods []ssh.AuthMethod
+	var closers []func()
+	cleanup := func() {
+		for _, fn := range closers {
+			fn()
+		}
+	}
+
+	// 1. Explicit key_file takes precedence. When key_file is set, d.password
+	// is treated only as its passphrase (never sent over the wire as ssh.Password).
+	if d.keyFile != "" {
+		keyPath, err := expandHomePath(d.keyFile)
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
+		}
+		signer, err := loadSSHKeySigner(keyPath, d.password)
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("%w: %v", ErrAuthFailed, err)
+		}
+		methods = append(methods, ssh.PublicKeys(signer))
+		return methods, cleanup, nil
+	}
+
+	// 2. Ambient ssh-agent via SSH_AUTH_SOCK (best-effort: skip if unavailable or empty).
+	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
+		agentConn, err := net.DialTimeout("unix", sock, 2*time.Second)
+		if err == nil {
+			signers, sErr := agent.NewClient(agentConn).Signers()
+			if sErr == nil && len(signers) > 0 {
+				closers = append(closers, func() { _ = agentConn.Close() })
+				methods = append(methods, ssh.PublicKeys(signers...))
+			} else {
+				_ = agentConn.Close()
+			}
+		}
+	}
+
+	// 3. Default unencrypted user keys (only when no explicit key_file is set).
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, name := range []string{"id_ed25519", "id_rsa"} {
+			candidate := filepath.Join(home, ".ssh", name)
+			keyBytes, err := os.ReadFile(candidate)
+			if err != nil {
+				continue
+			}
+			signer, err := ssh.ParsePrivateKey(keyBytes)
+			if err != nil {
+				continue
+			}
+			methods = append(methods, ssh.PublicKeys(signer))
+		}
+	}
+
+	// 4. Password fallback when provided.
+	if d.password != "" {
+		methods = append(methods, ssh.Password(d.password))
+	}
+
+	if len(methods) == 0 {
+		cleanup()
+		return nil, nil, fmt.Errorf("%w: не заданы ни пароль, ни SSH-ключ (key_file / SSH_AUTH_SOCK)", ErrAuthFailed)
+	}
+	return methods, cleanup, nil
+}
+
 func (d *DirectDialer) connectSSH(ctx context.Context) (*ssh.Client, error) {
 	hkCallback, err := d.getKnownHostsCallback()
 	if err != nil {
 		return nil, err
 	}
 
+	authMethods, cleanupAuth, err := d.sshAuthMethods()
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupAuth()
+
 	sshConfig := &ssh.ClientConfig{
-		User: d.user,
-		Auth: []ssh.AuthMethod{
-			ssh.Password(d.password),
-		},
+		User:            d.user,
+		Auth:            authMethods,
 		HostKeyCallback: hkCallback,
 		Timeout:         d.timeout,
+	}
+	if khPath, err := d.knownHostsPath(); err == nil {
+		if algos := knownHostKeyAlgorithms(khPath, d.proxyAddr); len(algos) > 0 {
+			sshConfig.HostKeyAlgorithms = algos
+		}
 	}
 
 	dialer := net.Dialer{

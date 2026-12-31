@@ -14,10 +14,11 @@ autostart   = false
 autoconnect = true
 
 [proxy]
-type   = "socks5"              # socks5 | http | ssh
+type   = "socks5"              # socks5 | http | https | ssh
 host   = "proxy.example.net"
 port   = 8000
 user   = "username"
+# key_file = "~/.ssh/id_ed25519" # опционально, только для type = "ssh" (ADR-030)
 # пароля здесь нет: gostpx set socks5://user:pass@host:port кладёт его
 # в credentials.toml рядом с этим файлом (права 0600, ADR-011)
 

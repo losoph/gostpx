@@ -100,6 +100,14 @@
           </div>
         </div>
 
+        <div id="ssh-key-row" class="form-row hidden">
+          <div class="form-group flex-1">
+            <label for="proxy_key_file">SSH-ключ (опционально):</label>
+            <input type="text" id="proxy_key_file" name="proxy_key_file" placeholder="~/.ssh/id_ed25519" autocomplete="off">
+            <div class="field-hint">Путь к приватному ключу (или используется <code>ssh-agent</code>). Пароль выше служит пароль-фразой ключа и не отправляется на сервер.</div>
+          </div>
+        </div>
+
         <div class="connection-check">
           <button type="button" id="btn-check" class="btn btn-secondary">Проверить соединение</button>
           <span id="check-status" class="status-indicator"></span>

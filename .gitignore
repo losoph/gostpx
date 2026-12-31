@@ -28,3 +28,4 @@ credentials.toml
 # ответы и логи агентов (tools/agents)
 /.agent-runs/
 /.agents/
+/.worktrees/

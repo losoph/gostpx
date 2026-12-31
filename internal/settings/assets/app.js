@@ -64,14 +64,22 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  ['proxy_type', 'proxy_host', 'proxy_port', 'proxy_user'].forEach(id => {
+  ['proxy_type', 'proxy_host', 'proxy_port', 'proxy_user', 'proxy_key_file'].forEach(id => {
     const el = document.getElementById(id);
     if (el) {
       el.addEventListener('input', syncCurrentProfileInMemory);
       el.addEventListener('change', syncCurrentProfileInMemory);
     }
   });
+  document.getElementById('proxy_type').addEventListener('change', updateSSHKeyVisibility);
 });
+
+function updateSSHKeyVisibility() {
+  const row = document.getElementById('ssh-key-row');
+  if (!row) return;
+  const isSSH = document.getElementById('proxy_type').value === 'ssh';
+  row.classList.toggle('hidden', !isSSH);
+}
 
 function syncCurrentProfileInMemory() {
   if (!currentProfileName || !profilesMap.has(currentProfileName)) return;
@@ -80,6 +88,8 @@ function syncCurrentProfileInMemory() {
   p.host = document.getElementById('proxy_host').value.trim();
   p.port = parseInt(document.getElementById('proxy_port').value, 10) || 0;
   p.user = document.getElementById('proxy_user').value.trim();
+  const keyEl = document.getElementById('proxy_key_file');
+  p.key_file = keyEl ? keyEl.value.trim() : '';
 }
 
 function switchProfile(newName) {
@@ -107,6 +117,9 @@ function selectProfile(name) {
   document.getElementById('proxy_host').value = p.host || '';
   document.getElementById('proxy_port').value = p.port || '';
   document.getElementById('proxy_user').value = p.user || '';
+  const keyEl = document.getElementById('proxy_key_file');
+  if (keyEl) keyEl.value = p.key_file || '';
+  updateSSHKeyVisibility();
 
   const pwdInput = document.getElementById('proxy_password');
   const clearBtn = document.getElementById('btn-clear-password');
@@ -356,6 +369,9 @@ async function checkConnection() {
   const password = document.getElementById('proxy_password').value;
   const profile = currentProfileName;
 
+  const keyEl = document.getElementById('proxy_key_file');
+  const key_file = keyEl ? keyEl.value.trim() : '';
+
   if (!host || isNaN(port) || port <= 0) {
     statusEl.className = 'status-indicator error';
     statusEl.textContent = '✗ Укажите хост и порт';
@@ -372,6 +388,7 @@ async function checkConnection() {
         host,
         port,
         user,
+        key_file,
         password,
         password_changed: passwordChanged
       })
@@ -404,11 +421,13 @@ async function saveSettings(e) {
       type: p.type || 'socks5',
       host: p.host || '',
       port: p.port || 1080,
-      user: p.user || ''
+      user: p.user || '',
+      key_file: p.key_file || ''
     };
   }
 
   const modeEl = document.getElementById('mode');
+  const keyEl = document.getElementById('proxy_key_file');
   const payload = {
     active_profile: currentProfileName,
     profiles: profilesObj,
@@ -417,6 +436,7 @@ async function saveSettings(e) {
     proxy_host: document.getElementById('proxy_host').value.trim(),
     proxy_port: parseInt(document.getElementById('proxy_port').value, 10) || 0,
     proxy_user: document.getElementById('proxy_user').value.trim(),
+    proxy_key_file: keyEl ? keyEl.value.trim() : '',
     dns_doh: storedDnsDoh,
     autostart: document.getElementById('autostart').checked,
     password: document.getElementById('proxy_password').value,

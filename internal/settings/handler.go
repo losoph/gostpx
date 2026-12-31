@@ -47,6 +47,7 @@ type ProfileDTO struct {
 	Host        string `json:"host"`
 	Port        int    `json:"port"`
 	User        string `json:"user"`
+	KeyFile     string `json:"key_file,omitempty"`
 	HasPassword bool   `json:"has_password,omitempty"`
 }
 
@@ -60,6 +61,7 @@ type SettingsData struct {
 	ProxyHost        string       `json:"proxy_host"`
 	ProxyPort        int          `json:"proxy_port"`
 	ProxyUser        string       `json:"proxy_user"`
+	ProxyKeyFile     string       `json:"proxy_key_file,omitempty"`
 	HasPassword      bool         `json:"has_password"`
 	CredentialsError string       `json:"credentials_error,omitempty"`
 	DNSDoH           string       `json:"dns_doh"`
@@ -77,6 +79,7 @@ type SaveSettingsRequest struct {
 	ProxyHost       string                `json:"proxy_host"`
 	ProxyPort       int                   `json:"proxy_port"`
 	ProxyUser       string                `json:"proxy_user"`
+	ProxyKeyFile    string                `json:"proxy_key_file,omitempty"`
 	Password        string                `json:"password"`
 	PasswordChanged bool                  `json:"password_changed"`
 	ClearPassword   bool                  `json:"clear_password"`
@@ -97,6 +100,7 @@ type CheckRequest struct {
 	Host            string `json:"host"`
 	Port            int    `json:"port"`
 	User            string `json:"user"`
+	KeyFile         string `json:"key_file,omitempty"`
 	Password        string `json:"password"`
 	PasswordChanged bool   `json:"password_changed"`
 }
@@ -221,6 +225,7 @@ func handleGetSettings(w http.ResponseWriter, r *http.Request, configPath string
 			Host:        p.Host,
 			Port:        p.Port,
 			User:        p.User,
+			KeyFile:     p.KeyFile,
 			HasPassword: hasPwd,
 		})
 	}
@@ -240,6 +245,7 @@ func handleGetSettings(w http.ResponseWriter, r *http.Request, configPath string
 		ProxyHost:        activeProxy.Host,
 		ProxyPort:        activeProxy.Port,
 		ProxyUser:        activeProxy.User,
+		ProxyKeyFile:     activeProxy.KeyFile,
 		HasPassword:      hasActivePwd,
 		CredentialsError: credErrStr,
 		DNSDoH:           cfg.DNS.DoH,
@@ -462,6 +468,9 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 				updates["proxy.host"] = newP.Host
 				updates["proxy.port"] = newP.Port
 				updates["proxy.user"] = newP.User
+				if newP.KeyFile != "" || cfg.Proxy.KeyFile != "" {
+					updates["proxy.key_file"] = newP.KeyFile
+				}
 			}
 			newDoc, err = config.UpdateBytes(newDoc, updates)
 			if err != nil {
@@ -524,6 +533,7 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 	}
 
 	// 3. Prepare surgical in-place updates map
+	reqKeyFile := strings.TrimSpace(req.ProxyKeyFile)
 	updates := map[string]any{
 		"autostart":      req.Autostart,
 		"active_profile": profileName,
@@ -536,6 +546,19 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 		"proxy.port": req.ProxyPort,
 		"proxy.user": req.ProxyUser,
 	}
+	var prevActiveKeyFile string
+	if cfg != nil {
+		prevActiveKeyFile = cfg.Proxy.KeyFile
+		if cfg.Profiles != nil {
+			if prevP, ok := cfg.Profiles[profileName]; ok && prevP.KeyFile != "" {
+				prevActiveKeyFile = prevP.KeyFile
+			}
+		}
+	}
+	if reqKeyFile != "" || prevActiveKeyFile != "" {
+		updates[fmt.Sprintf("profiles.%s.key_file", profileName)] = reqKeyFile
+		updates["proxy.key_file"] = reqKeyFile
+	}
 	if len(req.Profiles) > 0 {
 		for pName, pData := range req.Profiles {
 			if !isValidProfileName(pName) || pName == profileName {
@@ -545,6 +568,14 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 			updates[fmt.Sprintf("profiles.%s.host", pName)] = pData.Host
 			updates[fmt.Sprintf("profiles.%s.port", pName)] = pData.Port
 			updates[fmt.Sprintf("profiles.%s.user", pName)] = pData.User
+			pKeyFile := strings.TrimSpace(pData.KeyFile)
+			var prevPKeyFile string
+			if cfg != nil && cfg.Profiles != nil {
+				prevPKeyFile = cfg.Profiles[pName].KeyFile
+			}
+			if pKeyFile != "" || prevPKeyFile != "" {
+				updates[fmt.Sprintf("profiles.%s.key_file", pName)] = pKeyFile
+			}
 		}
 	}
 	if req.Mode != "" {
@@ -615,6 +646,7 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, opts Options) {
 			curP.Host != req.ProxyHost ||
 			curP.Port != req.ProxyPort ||
 			curP.User != req.ProxyUser ||
+			curP.KeyFile != reqKeyFile ||
 			(req.Mode != "" && cfg.Mode != req.Mode) {
 			changedProxy = true
 		}
@@ -658,6 +690,7 @@ func handleCheckConnection(w http.ResponseWriter, r *http.Request, configPath st
 	port := req.Port
 	proxyType := strings.TrimSpace(req.Type)
 	user := strings.TrimSpace(req.User)
+	keyFile := strings.TrimSpace(req.KeyFile)
 
 	cfg, _, _ := config.Load(configPath)
 
@@ -685,6 +718,9 @@ func handleCheckConnection(w http.ResponseWriter, r *http.Request, configPath st
 			}
 			if user == "" {
 				user = targetProxy.User
+			}
+			if keyFile == "" {
+				keyFile = targetProxy.KeyFile
 			}
 		}
 	}
@@ -719,10 +755,11 @@ func handleCheckConnection(w http.ResponseWriter, r *http.Request, configPath st
 	}
 
 	pCfg := config.ProxyConfig{
-		Type: proxyType,
-		Host: host,
-		Port: port,
-		User: user,
+		Type:    proxyType,
+		Host:    host,
+		Port:    port,
+		User:    user,
+		KeyFile: keyFile,
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)

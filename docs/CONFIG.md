@@ -57,10 +57,11 @@ autoconnect = true    # подключаться сразу при запуск�
 # ── Прокси-сервер ─────────────────────────────────────────
 
 [proxy]
-type   = "socks5"              # socks5 | http | https | ssh
-host   = "proxy.example.net"
-port   = 8000
-user   = "username"
+type     = "socks5"              # socks5 | http | https | ssh
+host     = "proxy.example.net"
+port     = 8000
+user     = "username"
+# key_file = "~/.ssh/id_ed25519" # опционально, только для type = "ssh" (ADR-030)
 # пароля здесь нет — он в credentials.toml рядом (§6, ADR-011)
 
 # ── DNS ───────────────────────────────────────────────────
@@ -164,4 +165,8 @@ gostpx set socks5://user:pass@proxy.example.net:8000
 
 Для `ssh://` ключ хоста должен быть в `~/.ssh/known_hosts`: проверка ключа
 обязательна. Если сервера там нет, подключись к нему обычным `ssh` один раз —
-тул намеренно не доверяет незнакомым ключам молча.
+тул намеренно не доверяет незнакомым ключам молча. Поддерживается вход по ключу
+(`key_file` в `config.toml`, `SSH_AUTH_SOCK`/`ssh-agent`, либо незашифрованные
+`~/.ssh/id_ed25519` и `~/.ssh/id_rsa`) — [ADR-030](DECISIONS.md#adr-030). Если
+`key_file` зашифрован, пароль-фраза читается из `credentials.toml` и не
+отправляется на сервер как пароль.

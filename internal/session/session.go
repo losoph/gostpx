@@ -1763,6 +1763,26 @@ func sameStopRecord(a, b *state.State) bool {
 		reflect.DeepEqual(a.SysproxySnapshot, b.SysproxySnapshot)
 }
 
+// isCleanlyStoppedRecord reports whether st represents a session record that
+// has been completely cleared by its owner's own graceful shutdown (no owner,
+// no listeners, no snapshot, no active/reconnecting/network-down flags).
+func isCleanlyStoppedRecord(st *state.State) bool {
+	if st == nil {
+		return false
+	}
+	return !st.ActiveSession &&
+		!st.Reconnecting &&
+		!st.NetworkDown &&
+		st.ReconnectAttempt == 0 &&
+		st.NextReconnect.IsZero() &&
+		st.PID == 0 &&
+		st.PIDIdentity == "" &&
+		st.SessionID == "" &&
+		st.HTTPListen == "" &&
+		st.SOCKSListen == "" &&
+		st.SysproxySnapshot == nil
+}
+
 func StopActiveSession(statePath string, reason string) error {
 	st, err := state.Load(statePath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1772,6 +1792,7 @@ func StopActiveSession(statePath string, reason string) error {
 	if st != nil {
 		targetPID = st.PID
 	}
+	weSignalledOwner := false
 	pidReusedDuringWait := false
 	if st != nil && (st.ActiveSession || st.Reconnecting) && targetPID > 0 && targetPID != os.Getpid() {
 		cls, clsErr := classifyRecordOwner(st, targetPID)
@@ -1779,6 +1800,7 @@ func StopActiveSession(statePath string, reason string) error {
 		case ownerAmbiguous:
 			return fmt.Errorf("не могу подтвердить владельца сессии PID %d: %w", targetPID, clsErr)
 		case ownerVerified:
+			weSignalledOwner = true
 			expectedIdentity := st.PIDIdentity
 			_ = terminatePID(targetPID)
 			deadline := time.Now().Add(stopWaitTimeout)
@@ -1829,6 +1851,11 @@ func StopActiveSession(statePath string, reason string) error {
 		}
 		changed := !sameStopRecord(st, curSt)
 		if changed {
+			if weSignalledOwner && isCleanlyStoppedRecord(curSt) {
+				// The verified owner we signalled finished its own graceful shutdown
+				// (unset system proxy and cleared state.json with PID 0). Keep its record.
+				return nil
+			}
 			cls, clsErr := classifyRecordOwner(curSt, curSt.PID)
 			switch cls {
 			case ownerAmbiguous:

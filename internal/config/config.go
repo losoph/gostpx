@@ -49,10 +49,11 @@ type Config struct {
 }
 
 type ProxyConfig struct {
-	Type string `toml:"type"`
-	Host string `toml:"host"`
-	Port int    `toml:"port"`
-	User string `toml:"user,omitempty"`
+	Type    string `toml:"type"`
+	Host    string `toml:"host"`
+	Port    int    `toml:"port"`
+	User    string `toml:"user,omitempty"`
+	KeyFile string `toml:"key_file,omitempty"`
 	// Secret is deprecated (ADR-011): the password lives in credentials.toml.
 	// Kept only so that older configs with `secret = "keyring:proxy"` still parse.
 	Secret string `toml:"secret,omitempty"`

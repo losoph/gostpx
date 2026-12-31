@@ -31,8 +31,8 @@
 │  ┌── ingress ──────────────┐   ┌── outbound ───────────┐ │
 │  │ TUN  (utun / wintun)    │   │  proxy.Proxy          │ │
 │  │ (только режим tun)      │──▶│   DirectDialer:       │ │
-│  │                         │   │   socks5 / http / ssh │ │
-│  └─────────────────────────┘   │                       │ │
+│  │                         │   │   socks5/http/https/  │ │
+│  └─────────────────────────┘   │   ssh                 │ │
 │                                └───────────────────────┘ │
 │  ┌── системный слой ────────────────────────────────────┐│
 │  │ маршруты · DoH-форвардер · utun                      ││
@@ -53,8 +53,9 @@ type TargetDialer interface {
 }
 ```
 
-Три протокола — `socks5`, `http`, `ssh` — реализованы в нём целиком
-([ADR-010](DECISIONS.md#adr-010)). Сторонних ядер нет.
+Четыре протокола — `socks5`, `http`, `https`, `ssh` — реализованы в нём целиком
+([ADR-010](DECISIONS.md#adr-010), [ADR-028](DECISIONS.md#adr-028)); для `ssh`
+поддерживаются `key_file` и `ssh-agent` ([ADR-030](DECISIONS.md#adr-030)). Сторонних ядер нет.
 
 Меняется только то, откуда приходит трафик:
 
@@ -226,15 +227,16 @@ internal/autostart/     управление автозапуском (LaunchAge
 internal/cli/           разбор команд, вывод статуса, коды возврата, gostpx env
 internal/config/        схема TOML, загрузка, валидация config.toml и credentials.toml (ADR-011)
 internal/dns/           локальный DoH-форвардер (Phase 3, отложено)
-internal/engine/        HTTP/SOCKS5 слушатели, outbound DirectDialer (socks5/http/ssh), reverse proxy, loopback bypass (ADR-019)
+internal/engine/        HTTP/SOCKS5 слушатели, outbound DirectDialer (socks5/http/https/ssh, ключи ADR-030), reverse proxy, loopback bypass (ADR-019)
 internal/ipc/           JSON-RPC транспорт и ACL для связи с демоном (Phase 3, отложено)
-internal/netwatch/      отслеживание смены сети (Phase 3, отложено; базовый watcher в engine)
+internal/netwatch/      wake-детектор и route-сокет macOS как быстрый триггер перепроверки (ADR-027); NotifyRouteChange2 на Windows отложен
 internal/notify/        системные уведомления об обрыве и восстановлении (macOS UserNotifications)
 internal/session/       жизненный цикл сессии, probe loop, автопереподключение, обработка событий
 internal/settings/      окно настроек (Wails v3 webview), точное сохранение TOML с сохранением комментариев
-internal/state/         runtime-состояние активной сессии (state.json)
+internal/state/         runtime-состояние активной сессии (state.json) и межпроцессная блокировка
 internal/sysproxy/      системный прокси: darwin.go (networksetup), windows.go (реестр HKCU + InternetSetOption), откат к снимку (ADR-015)
 internal/testupstream/  тестовые заглушки апстримов для интеграционных тестов
+internal/trayui/        единая пятицветная классификация индикатора сети (ADR-029)
 internal/tun/           TUN-устройство, маршруты, pin-route (Phase 3, отложено)
 build/                  упаковка (.app, .exe), смоук-тесты, CI
 docs/                   документация проекта

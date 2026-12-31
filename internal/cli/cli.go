@@ -453,21 +453,24 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	rttStr := ""
+	var upstreamErr error
 	if active && cfg.Proxy.Host != "" && cfg.Proxy.Port > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		rtt, err := engine.CheckProxy(ctx, cfg.Proxy.Host, cfg.Proxy.Port, 2*time.Second)
 		cancel()
 		if err == nil {
 			rttStr = "   " + FormatRTT(rtt)
+		} else {
+			upstreamErr = err
 		}
 	}
 
-	printTextStatusWithSysproxy(active, cfg, st, externalIP, externalCountry, rttStr, sysCur)
+	printTextStatusWithUpstream(active, cfg, st, externalIP, externalCountry, rttStr, sysCur, upstreamErr)
 	return nil
 }
 
 func printTextStatus(active bool, cfg *config.Config, st *state.State, externalIP, externalCountry, rttStr string) {
-	printTextStatusWithSysproxy(active, cfg, st, externalIP, externalCountry, rttStr, nil)
+	printTextStatusWithUpstream(active, cfg, st, externalIP, externalCountry, rttStr, nil, nil)
 }
 
 func formatSysproxyAddr(cur *sysproxy.Status) string {
@@ -510,6 +513,10 @@ func listenAddrMatchesHostPort(listenAddr, host string, port int) bool {
 // printTextStatusWithSysproxy renders the status using the actual system proxy
 // state (nil means "not queried"; legacy callers keep the previous output).
 func printTextStatusWithSysproxy(active bool, cfg *config.Config, st *state.State, externalIP, externalCountry, rttStr string, sys *sysproxy.Status) {
+	printTextStatusWithUpstream(active, cfg, st, externalIP, externalCountry, rttStr, sys, nil)
+}
+
+func printTextStatusWithUpstream(active bool, cfg *config.Config, st *state.State, externalIP, externalCountry, rttStr string, sys *sysproxy.Status, upstreamErr error) {
 	isAlive := session.RecordOwnerLiveness(st) != session.OwnerDead
 	isReconnecting := st.Reconnecting && isAlive
 	isNetworkDown := st.NetworkDown && isAlive
@@ -521,9 +528,14 @@ func printTextStatusWithSysproxy(active bool, cfg *config.Config, st *state.Stat
 		connSymbol := trayui.IndicatorConnected.Symbol()
 		if isNetworkDown {
 			connSymbol = trayui.IndicatorNoNetwork.Symbol()
+		} else if upstreamErr != nil {
+			connSymbol = trayui.IndicatorError.Symbol()
 		}
 		fmt.Printf("%s подключено      %s  %s:%d   режим: %s%s\n",
 			connSymbol, cfg.Proxy.Type, cfg.Proxy.Host, cfg.Proxy.Port, st.Mode, rttStr)
+		if upstreamErr != nil {
+			fmt.Printf("  ⚠ апстрим не отвечает на TCP: %v (сквозная проверка: gostpx test)\n", upstreamErr)
+		}
 		if isNetworkDown {
 			fmt.Println("  Сеть: нет локального подключения (ожидание)")
 		}
@@ -751,6 +763,9 @@ var setCmd = &cobra.Command{
 				masked = fmt.Sprintf("%s://%s:***@%s:%d", cfg.Proxy.Type, cfg.Proxy.User, cfg.Proxy.Host, cfg.Proxy.Port)
 			}
 			fmt.Printf("Текущий прокси: %s\n", masked)
+			if cfg.Proxy.Type == config.ProxyTypeSSH && cfg.Proxy.KeyFile != "" {
+				fmt.Printf("SSH-ключ: %s\n", cfg.Proxy.KeyFile)
+			}
 			return nil
 		}
 
